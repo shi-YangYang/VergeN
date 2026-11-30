@@ -33,14 +33,7 @@ export function MessageProvider({ children }: { children: ReactNode }) {
     <MessageContext value={message}>
       {children}
       {notice && (
-        <Portal
-          key={notice.id}
-          container={() =>
-            document.querySelector<HTMLElement>(
-              '[role="dialog"][aria-modal="true"]',
-            ) ?? document.body
-          }
-        >
+        <Portal key={notice.id}>
           <Snackbar
             open
             anchorOrigin={{ vertical: 'top', horizontal: 'center' }}

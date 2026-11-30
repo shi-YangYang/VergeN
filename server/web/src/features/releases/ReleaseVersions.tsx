@@ -2,9 +2,11 @@ import Button from '@mui/material/Button'
 import Checkbox from '@mui/material/Checkbox'
 import Chip from '@mui/material/Chip'
 import Paper from '@mui/material/Paper'
-import { type Dispatch, type SetStateAction } from 'react'
+import { useState, type Dispatch, type SetStateAction } from 'react'
 
 import { type AdminRelease } from '../../api'
+import { needsDownloadHandoff } from '../../components/download-handoff-env'
+import { DownloadHandoff } from '../../components/DownloadHandoff'
 
 import {
   INSTALLER_PLATFORMS,
@@ -26,9 +28,12 @@ export function ReleaseVersions({
   setSelectedHistory: Dispatch<SetStateAction<number[]>>
   loading: boolean
   busy: string
-  removeRelease: (release: AdminRelease) => Promise<void>
-  removeSelectedHistory: () => Promise<void>
+  removeRelease: (release: AdminRelease) => void
+  removeSelectedHistory: () => void
 }) {
+  const [handoff, setHandoff] = useState<{ title: string; url: string } | null>(
+    null,
+  )
   const historicalReleases = releases.slice(1)
   const selectedHistoryCount = historicalReleases.filter((release) =>
     selectedHistory.includes(release.id),
@@ -64,7 +69,7 @@ export function ReleaseVersions({
             variant="outlined"
             type="button"
             disabled={!!busy || loading || selectedHistoryCount === 0}
-            onClick={() => void removeSelectedHistory()}
+            onClick={removeSelectedHistory}
           >
             {busy === 'delete-history' ? '正在删除…' : '删除所选版本'}
           </Button>
@@ -114,8 +119,8 @@ export function ReleaseVersions({
                 variant="outlined"
                 color="error"
                 type="button"
-                disabled={!!busy}
-                onClick={() => void removeRelease(release)}
+                disabled={!!busy || loading}
+                onClick={() => removeRelease(release)}
               >
                 删除版本
               </Button>
@@ -123,16 +128,25 @@ export function ReleaseVersions({
             <p className="release-notes">{release.notes || '暂无更新说明'}</p>
             <div className="release-history-links">
               {INSTALLER_PLATFORMS.filter(({ key }) => links[key]).map(
-                ({ key }) => (
-                  <a
-                    key={key}
-                    href={links[key]}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    {PLATFORM_LABELS[key]} ↗
-                  </a>
-                ),
+                ({ key }) => {
+                  const url = `/download/releases/${release.id}/${key}`
+                  return (
+                    <a
+                      key={key}
+                      href={url}
+                      onClick={(event) => {
+                        if (!needsDownloadHandoff()) return
+                        event.preventDefault()
+                        setHandoff({
+                          title: `下载 v${release.version} · ${PLATFORM_LABELS[key]}`,
+                          url,
+                        })
+                      }}
+                    >
+                      {PLATFORM_LABELS[key]}
+                    </a>
+                  )
+                },
               )}
               <span className="muted">
                 {release.updater_platforms?.length
@@ -143,6 +157,14 @@ export function ReleaseVersions({
           </article>
         )
       })}
+      {handoff && (
+        <DownloadHandoff
+          title={handoff.title}
+          url={handoff.url}
+          onContinue={() => window.location.assign(handoff.url)}
+          onClose={() => setHandoff(null)}
+        />
+      )}
     </Paper>
   )
 }

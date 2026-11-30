@@ -15,6 +15,8 @@ import { useCallback, useEffect, useState } from 'react'
 import mark from '../../../../src/assets/image/vergen-mark.svg'
 import { fetchDownloadReleases, type EmployeeDownloads } from '../api'
 import { PLATFORM_GLYPHS, type PlatformKey } from '../assets/platform-glyphs'
+import { needsDownloadHandoff } from '../components/download-handoff-env'
+import { DownloadHandoff } from '../components/DownloadHandoff'
 import { alertContext } from '../components/message-context'
 import { LoadError } from '../components/Messages'
 import { PHONE_LAYOUT_QUERY } from '../components/PhoneLayout'
@@ -235,30 +237,46 @@ function PlatformCard({
 }) {
   const glyph = PLATFORM_GLYPHS[kind]
   const disabled = !url
+  const [handoff, setHandoff] = useState(false)
   return (
-    <CardActionArea
-      component="a"
-      disabled={disabled}
-      className={`platform-card${disabled ? ' platform-card-disabled' : ''}`}
-      href={disabled ? undefined : url}
-      target="_blank"
-      rel="noreferrer"
-      aria-disabled={disabled}
-    >
-      <svg viewBox={glyph.viewbox} width="34" height="34" aria-hidden>
-        {glyph.paths.map((path) => (
-          <path
-            key={path.slice(0, 14)}
-            d={path}
-            fill={kind === 'macos' ? 'currentColor' : glyph.color}
-          />
-        ))}
-      </svg>
-      <span>{label}</span>
-      {fileName && <span className="download-file-name">{fileName}</span>}
-      <span className="muted" style={{ fontSize: 12 }}>
-        {disabled ? '暂无安装包' : size ? `下载 · ${size}` : '下载'}
-      </span>
-    </CardActionArea>
+    <>
+      <CardActionArea
+        component="a"
+        disabled={disabled}
+        className={`platform-card${disabled ? ' platform-card-disabled' : ''}`}
+        href={disabled ? undefined : url}
+        rel="noreferrer"
+        onClick={(event) => {
+          if (!disabled && needsDownloadHandoff()) {
+            event.preventDefault()
+            setHandoff(true)
+          }
+        }}
+        aria-disabled={disabled}
+      >
+        <svg viewBox={glyph.viewbox} width="34" height="34" aria-hidden>
+          {glyph.paths.map((path) => (
+            <path
+              key={path.slice(0, 14)}
+              d={path}
+              fill={kind === 'macos' ? 'currentColor' : glyph.color}
+            />
+          ))}
+        </svg>
+        <span>{label}</span>
+        {fileName && <span className="download-file-name">{fileName}</span>}
+        <span className="muted" style={{ fontSize: 12 }}>
+          {disabled ? '暂无安装包' : size ? `下载 · ${size}` : '下载'}
+        </span>
+      </CardActionArea>
+      {handoff && (
+        <DownloadHandoff
+          title={`下载 ${label} 安装包`}
+          url={url}
+          onContinue={() => window.location.assign(url)}
+          onClose={() => setHandoff(false)}
+        />
+      )}
+    </>
   )
 }

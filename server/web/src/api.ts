@@ -247,7 +247,15 @@ export async function downloadAdminPackage(name: string) {
   const { url } = await request<{ url: string }>(
     `/admin/packages/${encodeURIComponent(name)}/download`,
   )
-  window.location.assign(url)
+  const target = new URL(url, window.location.origin)
+  if (
+    target.origin !== window.location.origin ||
+    target.username ||
+    target.password ||
+    decodeURIComponent(target.pathname) !== `/files/${name}`
+  )
+    throw new Error('下载地址与所选文件不符，请重新获取')
+  window.location.assign(target.href)
 }
 
 export const listPackages = () =>
@@ -326,7 +334,7 @@ export function uploadPackage(
         }
       }
       const body = new FormData()
-      body.append('file', file)
+      body.append('file', file, file.name)
       xhr.send(body)
     })
   return send(false)
@@ -381,9 +389,12 @@ export const importIOSSubscriptions = (text: string) =>
 export const revokeIOSSubscription = (id: number) =>
   request('/admin/ios/subscriptions/' + id, { method: 'DELETE' })
 
-export async function claimIOSSubscription(): Promise<string> {
+export async function claimIOSSubscription(
+  signal?: AbortSignal,
+): Promise<string> {
   const response = await fetch('/api/v1/download/ios/claim', {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     cache: 'no-store',
   })
