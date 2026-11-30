@@ -21,7 +21,13 @@ import TableRow from '@mui/material/TableRow'
 import ToggleButton from '@mui/material/ToggleButton'
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup'
 import useMediaQuery from '@mui/material/useMediaQuery'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react'
 import { useMatch, useNavigate, useSearchParams } from 'react-router-dom'
 
 import {
@@ -33,8 +39,11 @@ import {
   type IOSSubscription,
 } from '../../api'
 import { PLATFORM_GLYPHS } from '../../assets/platform-glyphs'
+import { ConfirmActionDialog } from '../../components/ConfirmActionDialog'
+import { needsDownloadHandoff } from '../../components/download-handoff-env'
+import { DownloadHandoff } from '../../components/DownloadHandoff'
 import { useMessage } from '../../components/message-context'
-import { MessageHelp } from '../../components/Messages'
+import { MessageHelp, MessageNotice } from '../../components/Messages'
 import { PHONE_LAYOUT_QUERY } from '../../components/PhoneLayout'
 
 const clashMiStoreURL = 'https://apps.apple.com/us/app/clash-mi/id6744321968'
@@ -56,36 +65,37 @@ function IOSAddressDialog({
   onClose: () => void
 }) {
   const fieldRef = useRef<HTMLInputElement>(null)
-  const [url, setUrl] = useState('')
-  const message = useMessage()
-  const [loading, setLoading] = useState(true)
+  const [result, setResult] = useState<
+    { url: string } | { error: string } | null
+  >(null)
+  const [attempt, setAttempt] = useState(0)
+  const [copied, setCopied] = useState<'copied' | 'manual' | null>(null)
   useEffect(() => {
     let active = true
     getIOSSubscriptionAddress(row.id)
-      .then((result) => {
-        if (active) {
-          setUrl(result.url)
-          setLoading(false)
-        }
+      .then((address) => {
+        if (active) setResult(address)
       })
       .catch((err) => {
-        if (active) {
-          setLoading(false)
-          message.error(err.message)
-        }
+        if (active)
+          setResult({
+            error: err instanceof Error ? err.message : '地址读取失败',
+          })
       })
     return () => {
       active = false
     }
-  }, [row.id, message])
+  }, [row.id, attempt])
+  const url = result && 'url' in result ? result.url : ''
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(url)
-      message.success('已复制订阅地址')
+      if (fieldRef.current) setCopied('copied')
     } catch {
-      fieldRef.current?.focus()
-      fieldRef.current?.select()
-      message.info('已选中地址，可手动复制')
+      if (!fieldRef.current) return
+      fieldRef.current.focus()
+      fieldRef.current.select()
+      setCopied('manual')
     }
   }
   return (
@@ -111,13 +121,34 @@ function IOSAddressDialog({
           readOnly
           value={url}
           onFocus={(e) => e.currentTarget.select()}
-          placeholder={loading ? '读取中…' : undefined}
+          placeholder={!result ? '读取中…' : !url ? '地址读取失败' : undefined}
         />
+        {result && 'error' in result && (
+          <MessageNotice kind="error" text={result.error} />
+        )}
+        {copied && (
+          <MessageNotice
+            kind={copied === 'copied' ? 'success' : 'info'}
+            text={
+              copied === 'copied' ? '已复制订阅地址' : '已选中地址，可手动复制'
+            }
+          />
+        )}
       </DialogContent>
       <DialogActions>
         <Button variant="outlined" onClick={onClose}>
           关闭
         </Button>
+        {result && 'error' in result && (
+          <Button
+            onClick={() => {
+              setResult(null)
+              setAttempt((value) => value + 1)
+            }}
+          >
+            重试读取
+          </Button>
+        )}
         <Button
           disabled={!url || row.status === 'revoked'}
           onClick={() => void copy()}
@@ -253,28 +284,25 @@ export function IOSSettingsPage() {
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(1)
   const [selected, setSelected] = useState<IOSSubscription | null>(null)
+  const [revokeTarget, setRevokeTarget] = useState<IOSSubscription | null>(null)
   const [busy, setBusy] = useState(true)
   const message = useMessage()
 
   const [loadFailed, setLoadFailed] = useState(false)
-  const run = useCallback(
-    async (action?: () => Promise<string>) => {
-      setBusy(true)
+  const run = useCallback(async () => {
+    setBusy(true)
 
-      try {
-        if (action) message.success(await action())
-        const response = await listIOSSubscriptions()
-        setItems(response.items ?? [])
-        setLoadFailed(false)
-      } catch (err) {
-        setLoadFailed(true)
-        message.error(err instanceof Error ? err.message : String(err))
-      } finally {
-        setBusy(false)
-      }
-    },
-    [message],
-  )
+    try {
+      const response = await listIOSSubscriptions()
+      setItems(response.items ?? [])
+      setLoadFailed(false)
+    } catch (err) {
+      setLoadFailed(true)
+      message.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [message])
   useEffect(() => {
     void run()
   }, [run])
@@ -300,19 +328,26 @@ export function IOSSettingsPage() {
       setFilter('available')
       setPage(Number.MAX_SAFE_INTEGER)
     }
-    void run(async () => `已新增 ${added} 条，跳过重复地址 ${skipped} 条`)
+    message.success(`已新增 ${added} 条，跳过重复地址 ${skipped} 条`)
+    void run()
   }
-  const revoke = (row: IOSSubscription) => {
-    if (
-      !window.confirm(
-        `撤销订阅 #${row.id}${row.employee ? '（' + row.employee + '）' : ''}？面板将停止发放此地址，已领取的员工也无法再领取。要停用原链接，请在家宽机上操作。`,
+  const revoke = async () => {
+    if (!revokeTarget || busy) return
+    setBusy(true)
+    try {
+      await revokeIOSSubscription(revokeTarget.id)
+      setItems((rows) =>
+        rows.map((row) =>
+          row.id === revokeTarget.id ? { ...row, status: 'revoked' } : row,
+        ),
       )
-    )
-      return
-    void run(async () => {
-      await revokeIOSSubscription(row.id)
-      return `已撤销订阅 #${row.id}`
-    })
+      setRevokeTarget(null)
+      message.success(`已撤销订阅 #${revokeTarget.id}`)
+      await run()
+    } catch (err) {
+      message.error(err instanceof Error ? err.message : '撤销失败，请重试')
+      setBusy(false)
+    }
   }
 
   const emptyLabel = busy
@@ -355,7 +390,7 @@ export function IOSSettingsPage() {
             variant="outlined"
             color="error"
             disabled={busy}
-            onClick={() => revoke(row)}
+            onClick={() => setRevokeTarget(row)}
           >
             撤销
           </Button>
@@ -549,7 +584,21 @@ export function IOSSettingsPage() {
         />
       )}
       {selected && (
-        <IOSAddressDialog row={selected} onClose={() => setSelected(null)} />
+        <IOSAddressDialog
+          key={selected.id}
+          row={selected}
+          onClose={() => setSelected(null)}
+        />
+      )}
+      {revokeTarget && (
+        <ConfirmActionDialog
+          title={`撤销订阅 #${revokeTarget.id}${revokeTarget.employee ? `（${revokeTarget.employee}）` : ''}？`}
+          description="面板将停止发放此地址，已领取的员工也无法再从这里领取。此操作不会停用原链接；如需停用，请在家宽机上操作。"
+          confirmLabel="确认撤销"
+          busy={busy}
+          onCancel={() => setRevokeTarget(null)}
+          onConfirm={revoke}
+        />
       )}
     </Paper>
   )
@@ -588,62 +637,7 @@ export function IOSLoginPrompt() {
 export function IOSDownloadCard() {
   const open = useMatch('/download/ios') !== null
   const navigate = useNavigate()
-  const close = () => navigate('/download', { replace: true })
-  const manualCopyRef = useRef<HTMLInputElement>(null)
-  const [manualCopy, setManualCopy] = useState(false)
   const apple = PLATFORM_GLYPHS.macos
-
-  const [url, setUrl] = useState('')
-  const message = useMessage()
-  const [busy, setBusy] = useState(false)
-  const copy = async () => {
-    setBusy(true)
-    setManualCopy(false)
-
-    const claim = claimIOSSubscription()
-    try {
-      let copied: Promise<boolean> | undefined
-      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-        const content = claim.then(
-          (value) => new Blob([value], { type: 'text/plain' }),
-        )
-        // Safari requires clipboard.write during the original click.
-        copied = navigator.clipboard
-          .write([new ClipboardItem({ 'text/plain': content })])
-          .then(
-            () => true,
-            () => false,
-          )
-        void content.catch(() => {})
-      }
-      const value = await claim
-      setUrl(value)
-      if (
-        copied
-          ? await copied
-          : await navigator.clipboard?.writeText(value).then(
-              () => true,
-              () => false,
-            )
-      ) {
-        message.success('订阅地址已复制')
-      } else {
-        setManualCopy(true)
-        message.info('请长按已选中的地址，选择「复制」。')
-      }
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : '领取失败，请重试')
-    } finally {
-      setBusy(false)
-    }
-  }
-  useEffect(() => {
-    if (manualCopy) {
-      manualCopyRef.current?.focus()
-      manualCopyRef.current?.select()
-    }
-  }, [manualCopy])
-
   return (
     <>
       <CardActionArea
@@ -658,51 +652,169 @@ export function IOSDownloadCard() {
         <span>iOS</span>
         <small className="muted">使用 Clash Mi</small>
       </CardActionArea>
-      <Dialog
-        open={open}
-        onClose={close}
-        maxWidth="xs"
-        fullWidth
-        aria-labelledby="ios-dialog-title"
-      >
-        <DialogTitle id="ios-dialog-title" className="dialog-heading">
-          <span>
-            在 iOS 上使用 Clash Mi{' '}
-            <MessageHelp label="iOS 订阅使用说明">
-              安装 Clash Mi 后，复制你的专属订阅地址并在应用中导入。
-            </MessageHelp>
-          </span>
-          <IconButton aria-label="关闭弹窗" onClick={close}>
-            <CloseRounded />
-          </IconButton>
-        </DialogTitle>
-        {manualCopy && (
-          <DialogContent>
-            <label className="ios-manual-copy">
-              专属订阅地址
-              <OutlinedInput
-                inputRef={manualCopyRef}
-                readOnly
-                value={url}
-                onFocus={(event) => event.currentTarget.select()}
-              />
-            </label>
-          </DialogContent>
-        )}
-        <DialogActions className="ios-dialog-actions">
-          <Button
-            variant="outlined"
-            href={clashMiStoreURL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            下载 Clash Mi
-          </Button>
-          <Button type="button" disabled={busy} onClick={() => void copy()}>
-            {busy ? '领取中…' : '复制订阅地址'}
-          </Button>
-        </DialogActions>
-      </Dialog>
+      {open && (
+        <IOSClaimDialog
+          onClose={() => navigate('/download', { replace: true })}
+        />
+      )}
     </>
+  )
+}
+
+async function writeClaimFromClick(
+  claim: Promise<string>,
+  signal: AbortSignal,
+) {
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    // Safari requires write() during the original click, before the claim resolves.
+    const content = claim.then((value) => {
+      if (signal.aborted) throw new DOMException('Canceled', 'AbortError')
+      return new Blob([value], { type: 'text/plain' })
+    })
+    // A browser that rejects write() may never consume the item's promise.
+    void content.catch(() => {})
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'text/plain': content }),
+      ])
+      return true
+    } catch {
+      return false
+    }
+  }
+  const value = await claim
+  if (signal.aborted) return false
+  try {
+    await navigator.clipboard.writeText(value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function IOSClaimDialog({ onClose }: { onClose: () => void }) {
+  const manualCopyRef = useRef<HTMLInputElement>(null)
+  const pendingRef = useRef<AbortController | null>(null)
+  const [manualUrl, setManualUrl] = useState('')
+  const [feedback, setFeedback] = useState<{
+    kind: 'success' | 'info' | 'error'
+    text: string
+  } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [storeHandoff, setStoreHandoff] = useState(false)
+
+  useLayoutEffect(() => () => pendingRef.current?.abort(), [])
+  useLayoutEffect(() => {
+    if (manualUrl) {
+      manualCopyRef.current?.focus()
+      manualCopyRef.current?.select()
+    }
+  }, [manualUrl])
+  const close = () => {
+    pendingRef.current?.abort()
+    onClose()
+  }
+  const copy = async () => {
+    if (pendingRef.current) return
+    const request = new AbortController()
+    pendingRef.current = request
+    setBusy(true)
+    setManualUrl('')
+    setFeedback(null)
+    try {
+      const claim = claimIOSSubscription(request.signal)
+      const [value, copied] = await Promise.all([
+        claim,
+        writeClaimFromClick(claim, request.signal),
+      ])
+      if (request.signal.aborted) return
+      if (copied) {
+        setFeedback({ kind: 'success', text: '订阅地址已复制' })
+      } else {
+        setManualUrl(value)
+        setFeedback({
+          kind: 'info',
+          text: '请长按已选中的地址，选择「复制」。',
+        })
+      }
+    } catch (err) {
+      if (!request.signal.aborted) {
+        setFeedback({
+          kind: 'error',
+          text: err instanceof Error ? err.message : '领取失败，请重试',
+        })
+      }
+    } finally {
+      if (!request.signal.aborted) {
+        pendingRef.current = null
+        setBusy(false)
+      }
+    }
+  }
+  if (storeHandoff) {
+    return (
+      <DownloadHandoff
+        title="下载 Clash Mi"
+        url={clashMiStoreURL}
+        onContinue={() => window.location.assign(clashMiStoreURL)}
+        onClose={() => setStoreHandoff(false)}
+      />
+    )
+  }
+  return (
+    <Dialog
+      open
+      onClose={close}
+      maxWidth="xs"
+      fullWidth
+      aria-labelledby="ios-dialog-title"
+    >
+      <DialogTitle id="ios-dialog-title" className="dialog-heading">
+        <span>
+          在 iOS 上使用 Clash Mi{' '}
+          <MessageHelp label="iOS 订阅使用说明">
+            安装 Clash Mi 后，复制你的专属订阅地址并在应用中导入。
+          </MessageHelp>
+        </span>
+        <IconButton aria-label="关闭弹窗" onClick={close}>
+          <CloseRounded />
+        </IconButton>
+      </DialogTitle>
+      {manualUrl && (
+        <DialogContent>
+          <label className="ios-manual-copy">
+            专属订阅地址
+            <OutlinedInput
+              inputRef={manualCopyRef}
+              readOnly
+              value={manualUrl}
+              onFocus={(event) => event.currentTarget.select()}
+            />
+          </label>
+        </DialogContent>
+      )}
+      {feedback && <MessageNotice {...feedback} />}
+      <DialogActions className="ios-dialog-actions">
+        <Button
+          variant="outlined"
+          href={clashMiStoreURL}
+          rel="noreferrer"
+          disabled={busy}
+          onClick={(event) => {
+            if (needsDownloadHandoff()) {
+              event.preventDefault()
+              setManualUrl('')
+              setFeedback(null)
+              setStoreHandoff(true)
+            }
+          }}
+        >
+          下载 Clash Mi
+        </Button>
+        <Button type="button" disabled={busy} onClick={() => void copy()}>
+          {busy ? '领取中…' : '复制订阅地址'}
+        </Button>
+      </DialogActions>
+    </Dialog>
   )
 }

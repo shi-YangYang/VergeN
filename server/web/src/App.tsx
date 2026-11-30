@@ -67,7 +67,6 @@ import {
   deleteUser,
   updateAnnouncement,
   updateSubscription,
-  type AdminAnnouncement,
   type AdminSettings,
   type AdminSubscription,
   type AdminUser,
@@ -85,6 +84,7 @@ import heroStill from './assets/optical-fiber.webp'
 import { PLATFORM_GLYPHS } from './assets/platform-glyphs'
 import { adminPage, NAV } from './components/admin-navigation-model'
 import { AdminNavigation, PhoneNavigation } from './components/AdminNavigation'
+import { ConfirmActionDialog } from './components/ConfirmActionDialog'
 import { useMessage, alertContext } from './components/message-context'
 import {
   MessageHelp,
@@ -100,10 +100,31 @@ import {
   PLATFORM_LABELS,
 } from './features/releases/platforms'
 import { ReleasePage } from './features/releases/ReleasePage'
+import { useAdminRecords, useAdminSubmit } from './features/useAdminRecords'
 import { DownloadPage } from './pages/DownloadPage'
 
+const readSubscriptions = async () =>
+  (await listSubscriptions()).subscriptions ?? []
+const readAnnouncements = async () =>
+  (await listAnnouncements()).announcements ?? []
+const readUsers = async () => (await listUsers()).users ?? []
+const subscriptionLabel = (sub: AdminSubscription) => sub.name || `#${sub.id}`
+const userLabel = (user: AdminUser) =>
+  user.display_name && user.display_name !== user.username
+    ? `${user.display_name}（${user.username}）`
+    : user.username
+
 function SubscriptionsPage() {
-  const [subs, setSubs] = useState<AdminSubscription[] | null>(null)
+  const {
+    records: subs,
+    loadError,
+    reload,
+    deletion,
+  } = useAdminRecords(
+    readSubscriptions,
+    deleteSubscription,
+    (sub) => `已删除订阅「${subscriptionLabel(sub)}」`,
+  )
   const [name, setName] = useState('')
   const [url, setUrl] = useState('')
   const [editId, setEditId] = useState<number | null>(null)
@@ -111,43 +132,29 @@ function SubscriptionsPage() {
   const [editUrl, setEditUrl] = useState('')
   const message = useMessage()
 
-  const [loadError, setLoadError] = useState('')
-  const reload = useCallback(async () => {
-    setLoadError('')
-    try {
-      const data = await listSubscriptions()
-      setSubs(data.subscriptions ?? [])
-    } catch (err) {
-      setLoadError(alertContext(err))
+  const create = useAdminSubmit(async () => {
+    if (!url.trim()) {
+      message.error('请输入订阅 URL')
+      return
     }
-  }, [])
-
-  useEffect(() => {
+    await createSubscription(name.trim(), url.trim())
+    setName('')
+    setUrl('')
     void reload()
-  }, [reload])
+  })
 
-  const create = async (event: FormEvent) => {
-    event.preventDefault()
-    if (!url.trim()) return
-    try {
-      await createSubscription(name.trim(), url.trim())
-      setName('')
-      setUrl('')
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
+  const edit = useAdminSubmit(async () => {
+    if (editId === null) return
+    if (!editUrl.trim()) {
+      message.error('请输入订阅 URL')
+      return
     }
-  }
-
-  const saveEdit = async () => {
-    if (editId === null || !editUrl.trim()) return
-    try {
-      await updateSubscription(editId, editName.trim(), editUrl.trim())
-      setEditId(null)
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
-    }
+    await updateSubscription(editId, editName.trim(), editUrl.trim())
+    setEditId(null)
+    void reload()
+  })
+  const closeEdit = () => {
+    if (!edit.busy) setEditId(null)
   }
 
   const toggleEnabled = async (id: number, enabled: boolean) => {
@@ -159,36 +166,25 @@ function SubscriptionsPage() {
     }
   }
 
-  const remove = async (sub: AdminSubscription) => {
-    if (
-      sub.enabled &&
-      !window.confirm('该订阅对员工可选，确认删除？员工端将立即失去该选项。')
-    ) {
-      return
-    }
-    try {
-      await deleteSubscription(sub.id)
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
-    }
-  }
-
   return (
     <Paper component="section" variant="outlined" className="panel">
       <CreateFormSection label="添加订阅">
-        <form className="create-form" onSubmit={create}>
+        <form className="create-form" onSubmit={create.onSubmit}>
           <TextField
             label="名称(可选)"
             value={name}
+            disabled={create.busy}
             onChange={(e) => setName(e.target.value)}
           />
           <TextField
             label="订阅 URL"
             value={url}
+            disabled={create.busy}
             onChange={(e) => setUrl(e.target.value)}
           />
-          <Button type="submit">添加订阅</Button>
+          <Button type="submit" disabled={create.busy}>
+            添加订阅
+          </Button>
         </form>
       </CreateFormSection>
       {loadError && (
@@ -225,6 +221,7 @@ function SubscriptionsPage() {
                   <label className="check">
                     <Checkbox
                       checked={sub.enabled}
+                      disabled={deletion.pendingId === sub.id}
                       onChange={(e) =>
                         void toggleEnabled(sub.id, e.target.checked)
                       }
@@ -236,6 +233,7 @@ function SubscriptionsPage() {
                   <div className="action-buttons">
                     <Button
                       variant="outlined"
+                      disabled={deletion.pendingId === sub.id}
                       onClick={() => {
                         setEditId(editId === sub.id ? null : sub.id)
                         setEditName(sub.name)
@@ -247,9 +245,10 @@ function SubscriptionsPage() {
                     <Button
                       variant="outlined"
                       color="error"
-                      onClick={() => void remove(sub)}
+                      disabled={deletion.pendingId !== null}
+                      onClick={() => deletion.request(sub, sub.enabled)}
                     >
-                      删除
+                      {deletion.pendingId === sub.id ? '正在删除…' : '删除'}
                     </Button>
                   </div>
                 </TableCell>
@@ -265,38 +264,50 @@ function SubscriptionsPage() {
           </TableBody>
         </Table>
       </div>
+      {deletion.target && (
+        <ConfirmActionDialog
+          title="删除订阅"
+          description={`订阅「${subscriptionLabel(deletion.target)}」对员工可选。删除后，员工将不能再选择此订阅。`}
+          onCancel={deletion.cancel}
+          onConfirm={deletion.confirm}
+          busy={deletion.pendingId !== null}
+        />
+      )}
       {editId !== null && (
         <Dialog
           open
           fullWidth
           maxWidth="xs"
           aria-labelledby="edit-title"
-          onClose={() => setEditId(null)}
+          onClose={closeEdit}
         >
-          <form
-            onSubmit={(event) => {
-              event.preventDefault()
-              void saveEdit()
-            }}
-          >
+          <form onSubmit={edit.onSubmit}>
             <DialogTitle id="edit-title">编辑订阅 #{editId}</DialogTitle>
             <DialogContent className="edit-fields">
               <TextField
                 label="名称"
                 value={editName}
+                disabled={edit.busy}
                 onChange={(e) => setEditName(e.target.value)}
               />
               <TextField
                 label="URL"
                 value={editUrl}
+                disabled={edit.busy}
                 onChange={(e) => setEditUrl(e.target.value)}
               />
             </DialogContent>
             <DialogActions>
-              <Button variant="outlined" onClick={() => setEditId(null)}>
+              <Button
+                variant="outlined"
+                disabled={edit.busy}
+                onClick={closeEdit}
+              >
                 取消
               </Button>
-              <Button type="submit">确认</Button>
+              <Button type="submit" disabled={edit.busy}>
+                确认
+              </Button>
             </DialogActions>
           </form>
         </Dialog>
@@ -306,7 +317,16 @@ function SubscriptionsPage() {
 }
 
 function AnnouncementPage() {
-  const [items, setItems] = useState<AdminAnnouncement[] | null>(null)
+  const {
+    records: items,
+    loadError,
+    reload,
+    deletion,
+  } = useAdminRecords(
+    readAnnouncements,
+    deleteAnnouncement,
+    (item) => `已删除公告「${item.title}」`,
+  )
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
   const [editId, setEditId] = useState<number | null>(null)
@@ -314,43 +334,29 @@ function AnnouncementPage() {
   const [editContent, setEditContent] = useState('')
   const message = useMessage()
 
-  const [loadError, setLoadError] = useState('')
-  const reload = useCallback(async () => {
-    setLoadError('')
-    try {
-      const data = await listAnnouncements()
-      setItems(data.announcements ?? [])
-    } catch (err) {
-      setLoadError(alertContext(err))
+  const create = useAdminSubmit(async () => {
+    if (!title.trim()) {
+      message.error('请输入公告标题')
+      return
     }
-  }, [])
-
-  useEffect(() => {
+    await createAnnouncement(title.trim(), content)
+    setTitle('')
+    setContent('')
     void reload()
-  }, [reload])
+  })
 
-  const create = async (event: FormEvent) => {
-    event.preventDefault()
-    if (!title.trim()) return
-    try {
-      await createAnnouncement(title.trim(), content)
-      setTitle('')
-      setContent('')
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
+  const edit = useAdminSubmit(async () => {
+    if (editId === null) return
+    if (!editTitle.trim()) {
+      message.error('请输入公告标题')
+      return
     }
-  }
-
-  const saveEdit = async () => {
-    if (editId === null || !editTitle.trim()) return
-    try {
-      await updateAnnouncement(editId, editTitle.trim(), editContent)
-      setEditId(null)
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
-    }
+    await updateAnnouncement(editId, editTitle.trim(), editContent)
+    setEditId(null)
+    void reload()
+  })
+  const closeEdit = () => {
+    if (!edit.busy) setEditId(null)
   }
 
   const toggleEnabled = async (id: number, enabled: boolean) => {
@@ -362,30 +368,14 @@ function AnnouncementPage() {
     }
   }
 
-  const remove = async (item: AdminAnnouncement) => {
-    if (
-      item.enabled &&
-      !window.confirm(
-        '该公告正在下发，确认删除？删除后将停止向客户端下发这条公告。',
-      )
-    ) {
-      return
-    }
-    try {
-      await deleteAnnouncement(item.id)
-      await reload()
-    } catch (err) {
-      message.error(alertContext(err))
-    }
-  }
-
   return (
     <Paper component="section" variant="outlined" className="panel">
       <CreateFormSection label="添加公告">
-        <form className="create-form" onSubmit={create}>
+        <form className="create-form" onSubmit={create.onSubmit}>
           <TextField
             label="标题"
             value={title}
+            disabled={create.busy}
             onChange={(e) => setTitle(e.target.value)}
           />
           <TextField
@@ -394,9 +384,12 @@ function AnnouncementPage() {
             minRows={2}
             maxRows={8}
             value={content}
+            disabled={create.busy}
             onChange={(e) => setContent(e.target.value)}
           />
-          <Button type="submit">添加公告</Button>
+          <Button type="submit" disabled={create.busy}>
+            添加公告
+          </Button>
         </form>
       </CreateFormSection>
       {loadError && (
@@ -433,6 +426,7 @@ function AnnouncementPage() {
                   <label className="check">
                     <Checkbox
                       checked={item.enabled}
+                      disabled={deletion.pendingId === item.id}
                       onChange={(e) =>
                         void toggleEnabled(item.id, e.target.checked)
                       }
@@ -444,6 +438,7 @@ function AnnouncementPage() {
                   <div className="action-buttons">
                     <Button
                       variant="outlined"
+                      disabled={deletion.pendingId === item.id}
                       onClick={() => {
                         setEditId(editId === item.id ? null : item.id)
                         setEditTitle(item.title)
@@ -455,9 +450,10 @@ function AnnouncementPage() {
                     <Button
                       variant="outlined"
                       color="error"
-                      onClick={() => void remove(item)}
+                      disabled={deletion.pendingId !== null}
+                      onClick={() => deletion.request(item, item.enabled)}
                     >
-                      删除
+                      {deletion.pendingId === item.id ? '正在删除…' : '删除'}
                     </Button>
                   </div>
                 </TableCell>
@@ -473,25 +469,30 @@ function AnnouncementPage() {
           </TableBody>
         </Table>
       </div>
+      {deletion.target && (
+        <ConfirmActionDialog
+          title="删除公告"
+          description={`公告「${deletion.target.title}」正在下发。删除后，客户端将不再收到这条公告。`}
+          onCancel={deletion.cancel}
+          onConfirm={deletion.confirm}
+          busy={deletion.pendingId !== null}
+        />
+      )}
       {editId !== null && (
         <Dialog
           open
           fullWidth
           maxWidth="xs"
           aria-labelledby="edit-title"
-          onClose={() => setEditId(null)}
+          onClose={closeEdit}
         >
-          <form
-            onSubmit={(event) => {
-              event.preventDefault()
-              void saveEdit()
-            }}
-          >
+          <form onSubmit={edit.onSubmit}>
             <DialogTitle id="edit-title">编辑公告 #{editId}</DialogTitle>
             <DialogContent className="edit-fields">
               <TextField
                 label="标题"
                 value={editTitle}
+                disabled={edit.busy}
                 onChange={(e) => setEditTitle(e.target.value)}
               />
               <TextField
@@ -500,14 +501,21 @@ function AnnouncementPage() {
                 minRows={2}
                 maxRows={8}
                 value={editContent}
+                disabled={edit.busy}
                 onChange={(e) => setEditContent(e.target.value)}
               />
             </DialogContent>
             <DialogActions>
-              <Button variant="outlined" onClick={() => setEditId(null)}>
+              <Button
+                variant="outlined"
+                disabled={edit.busy}
+                onClick={closeEdit}
+              >
                 取消
               </Button>
-              <Button type="submit">确认</Button>
+              <Button type="submit" disabled={edit.busy}>
+                确认
+              </Button>
             </DialogActions>
           </form>
         </Dialog>
@@ -855,7 +863,16 @@ function LoginPage({
 }
 
 function UsersPanel() {
-  const [users, setUsers] = useState<AdminUser[] | null>(null)
+  const {
+    records: users,
+    loadError,
+    reload,
+    deletion,
+  } = useAdminRecords(
+    readUsers,
+    deleteUser,
+    (user) => `已删除账号「${userLabel(user)}」`,
+  )
   const message = useMessage()
   const [newName, setNewName] = useState('')
   const [newPassword, setNewPassword] = useState('')
@@ -865,21 +882,6 @@ function UsersPanel() {
   const [resetPassword, setResetPassword] = useState('')
   const [bindId, setBindId] = useState<number | null>(null)
   const [bindDingtalk, setBindDingtalk] = useState('')
-
-  const [loadError, setLoadError] = useState('')
-  const reload = useCallback(async () => {
-    setLoadError('')
-    try {
-      const data = await listUsers()
-      setUsers(data.users ?? [])
-    } catch (err) {
-      setLoadError(alertContext(err))
-    }
-  }, [])
-
-  useEffect(() => {
-    void reload()
-  }, [reload])
 
   const create = async (event: FormEvent) => {
     event.preventDefault()
@@ -903,18 +905,6 @@ function UsersPanel() {
       message.error(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
-    }
-  }
-
-  const remove = async (id: number, username: string) => {
-    if (!window.confirm(`删除账号「${username}」后不可恢复,继续?`)) {
-      return
-    }
-    try {
-      await deleteUser(id)
-      await reload()
-    } catch (err) {
-      message.error(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -1033,17 +1023,14 @@ function UsersPanel() {
                       <Button
                         variant="outlined"
                         color="error"
-                        onClick={() =>
-                          void remove(
-                            user.id,
-                            user.display_name || user.username,
-                          )
-                        }
+                        disabled={deletion.pendingId !== null}
+                        onClick={() => deletion.request(user, true)}
                       >
-                        删除
+                        {deletion.pendingId === user.id ? '正在删除…' : '删除'}
                       </Button>
                       <Button
                         variant="outlined"
+                        disabled={deletion.pendingId === user.id}
                         onClick={() =>
                           setResetId(resetId === user.id ? null : user.id)
                         }
@@ -1052,6 +1039,7 @@ function UsersPanel() {
                       </Button>
                       <Button
                         variant="outlined"
+                        disabled={deletion.pendingId === user.id}
                         onClick={() => {
                           setBindId(bindId === user.id ? null : user.id)
                           setBindDingtalk(user.dingtalk_userid)
@@ -1073,6 +1061,15 @@ function UsersPanel() {
             </TableBody>
           </Table>
         </div>
+        {deletion.target && (
+          <ConfirmActionDialog
+            title="删除员工账号"
+            description={`删除账号「${userLabel(deletion.target)}」后不可恢复。`}
+            onCancel={deletion.cancel}
+            onConfirm={deletion.confirm}
+            busy={deletion.pendingId !== null}
+          />
+        )}
         {resetId !== null && (
           <Dialog
             open
@@ -1282,7 +1279,7 @@ function RouterShell() {
     }
   }, [isDownload, message])
   const [user, setUser] = useState<string>('')
-  const { pathname } = useLocation()
+  const { pathname, search, hash } = useLocation()
   const { tab, section } = adminPage(pathname)
   const [groupOverride, setGroupOverride] = useState<{
     path: string
@@ -1360,7 +1357,9 @@ function RouterShell() {
             setUser(username)
             setAuthed(true)
             navigate(
-              pathname.startsWith('/admin/') ? pathname : '/admin/dashboard',
+              pathname.startsWith('/admin/')
+                ? { pathname, search, hash }
+                : '/admin/dashboard',
               { replace: true },
             )
           }}

@@ -3,7 +3,7 @@ import Checkbox from '@mui/material/Checkbox'
 import LinearProgress from '@mui/material/LinearProgress'
 import OutlinedInput from '@mui/material/OutlinedInput'
 import Paper from '@mui/material/Paper'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 
 import {
@@ -17,8 +17,9 @@ import {
   type AdminRelease,
   type PackageFile,
 } from '../../api'
+import { ConfirmActionDialog } from '../../components/ConfirmActionDialog'
 import { useMessage, alertContext } from '../../components/message-context'
-import { MessageHelp } from '../../components/Messages'
+import { LoadError, MessageHelp } from '../../components/Messages'
 import { Select } from '../../components/Select'
 
 import { PackageUpload } from './PackageUpload'
@@ -38,11 +39,47 @@ import { RELEASE_SECTIONS, type ReleaseSection } from './release-sections'
 import { ReleaseFileLibrary } from './ReleaseFileLibrary'
 import { ReleaseVersions } from './ReleaseVersions'
 
+type PendingRemoval = {
+  action: 'delete-release' | 'delete-history' | 'delete-package'
+  title: string
+  description: string
+  run: () => Promise<void>
+}
+
+type ListState =
+  | { status: 'loading' | 'ready' }
+  | { status: 'error'; error: string }
+
+function useListRead<T>(read: () => Promise<T>, receive: (data: T) => void) {
+  const [state, setState] = useState<ListState>({ status: 'loading' })
+  const latestRef = useRef(0)
+  const reload = useCallback(async () => {
+    const request = ++latestRef.current
+    setState({ status: 'loading' })
+    try {
+      const data = await read()
+      if (request !== latestRef.current) return
+      receive(data)
+      setState({ status: 'ready' })
+    } catch (err) {
+      if (request === latestRef.current)
+        setState({ status: 'error', error: alertContext(err) })
+    }
+  }, [read, receive])
+
+  useEffect(() => {
+    void reload()
+    return () => {
+      latestRef.current += 1
+    }
+  }, [reload])
+  return { ...state, reload }
+}
+
 export function ReleasePage({ section }: { section: ReleaseSection }) {
   const [releases, setReleases] = useState<AdminRelease[]>([])
   const [selectedHistory, setSelectedHistory] = useState<number[]>([])
   const [packages, setPackages] = useState<PackageFile[]>([])
-  const [loading, setLoading] = useState(true)
   const [version, setVersion] = useState('')
   const [notes, setNotes] = useState('')
   const [selected, setSelected] = useState<
@@ -54,6 +91,7 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     Record<string, { name: string; text: string }>
   >({})
   const [busy, setBusy] = useState('')
+  const [removal, setRemoval] = useState<PendingRemoval | null>(null)
   const [progress, setProgress] = useState({
     name: '',
     loaded: 0,
@@ -61,6 +99,32 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     speed: 0,
   })
   const message = useMessage()
+  const receiveReleases = useCallback(
+    ({ releases }: { releases: AdminRelease[] }) => {
+      setReleases(releases)
+      setVersion(
+        (value) => value || nextReleaseVersion(releases.map((r) => r.version)),
+      )
+      setSelectedHistory((value) =>
+        value.filter((id) => releases.slice(1).some((r) => r.id === id)),
+      )
+    },
+    [],
+  )
+  const receivePackages = useCallback(
+    (data: { packages: PackageFile[] }) => setPackages(data.packages),
+    [],
+  )
+  const releaseRead = useListRead(listReleases, receiveReleases)
+  const packageRead = useListRead(listPackages, receivePackages)
+  const loading =
+    releaseRead.status !== 'ready' || packageRead.status !== 'ready'
+  const failedList =
+    section !== 'files' && releaseRead.status === 'error'
+      ? releaseRead
+      : section !== 'versions' && packageRead.status === 'error'
+        ? packageRead
+        : null
   const historicalReleases = releases.slice(1)
   const selectedHistoricalReleases = historicalReleases.filter((release) =>
     selectedHistory.includes(release.id),
@@ -87,38 +151,6 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     notes.trim() !== '' &&
     selectedPlatforms.length > 0 &&
     (!enableUpdater || (updaterTargets.length > 0 && !incompleteUpdate))
-
-  const reload = useCallback(async () => {
-    setLoading(true)
-    try {
-      const [releaseData, packageData] = await Promise.all([
-        listReleases(),
-        listPackages(),
-      ])
-      setReleases(releaseData.releases)
-      setPackages(packageData.packages)
-      setVersion(
-        (value) =>
-          value ||
-          nextReleaseVersion(
-            releaseData.releases.map((release) => release.version),
-          ),
-      )
-      setSelectedHistory((value) =>
-        value.filter((id) =>
-          releaseData.releases.slice(1).some((release) => release.id === id),
-        ),
-      )
-    } catch (err) {
-      message.error(alertContext(err))
-    } finally {
-      setLoading(false)
-    }
-  }, [message])
-
-  useEffect(() => {
-    void reload()
-  }, [reload])
 
   const selectInstaller = (platform: ReleasePlatform, name: string) => {
     setSelected((value) => ({ ...value, [platform]: name }))
@@ -277,7 +309,7 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
       message.success(
         `v${data.release.version} 已发布，下载页和客户端版本信息已更新`,
       )
-      await reload()
+      await Promise.all([releaseRead.reload(), packageRead.reload()])
     } catch (err) {
       message.error(alertContext(err))
     } finally {
@@ -285,19 +317,12 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     }
   }
 
-  const removeRelease = async (release: AdminRelease) => {
-    if (
-      !window.confirm(
-        `删除版本 v${release.version}？该版本将从下载页移除，安装包文件仍然保留。`,
-      )
-    )
-      return
-    setBusy('delete-release')
-
+  const confirmRemoval = async () => {
+    if (!removal || busy) return
+    setBusy(removal.action)
     try {
-      await deleteRelease(release.id)
-      message.success(`v${release.version} 已删除`)
-      await reload()
+      await removal.run()
+      setRemoval(null)
     } catch (err) {
       message.error(alertContext(err))
     } finally {
@@ -305,63 +330,63 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     }
   }
 
-  const removeSelectedHistory = async () => {
+  const removeRelease = (release: AdminRelease) =>
+    setRemoval({
+      action: 'delete-release',
+      title: `删除版本 v${release.version}？`,
+      description: '该版本将从下载页移除，安装包文件仍然保留。',
+      run: async () => {
+        await deleteRelease(release.id)
+        setReleases((value) => value.filter(({ id }) => id !== release.id))
+        setSelectedHistory((value) => value.filter((id) => id !== release.id))
+        message.success(`v${release.version} 已删除`)
+      },
+    })
+
+  const removeSelectedHistory = () => {
     if (busy || !selectedHistoricalReleases.length) return
     const versions = selectedHistoricalReleases
       .map((release) => `v${release.version}`)
       .join('、')
-    if (
-      !window.confirm(
-        `删除选中的 ${selectedHistoricalReleases.length} 个历史版本（${versions}）？这些版本将从下载页移除，安装包文件仍然保留。`,
-      )
-    )
-      return
-    setBusy('delete-history')
-
-    try {
-      const { deleted, failed } = await deleteHistoricalReleases(
-        releases,
-        selectedHistory,
-        deleteRelease,
-      )
-      setSelectedHistory(failed.map((release) => release.id))
-      if (failed.length)
-        message.error(
-          `已删除 ${deleted.length} 个历史版本。以下版本删除失败，可重试：${failed.map((release) => `v${release.version}（${alertContext(release.error)}）`).join('、')}`,
+    setRemoval({
+      action: 'delete-history',
+      title: `删除选中的 ${selectedHistoricalReleases.length} 个历史版本？`,
+      description: `${versions} 将从下载页移除，安装包文件仍然保留。`,
+      run: async () => {
+        const { deleted, failed } = await deleteHistoricalReleases(
+          releases,
+          selectedHistory,
+          deleteRelease,
         )
-      else message.success(`已删除 ${deleted.length} 个历史版本`)
-      await reload()
-    } finally {
-      setBusy('')
-    }
+        setReleases((value) => value.filter(({ id }) => !deleted.includes(id)))
+        setSelectedHistory(failed.map(({ id }) => id))
+        if (failed.length)
+          message.error(
+            `已删除 ${deleted.length} 个历史版本。以下版本删除失败，可重试：${failed.map((release) => `v${release.version}（${alertContext(release.error)}）`).join('、')}`,
+          )
+        else message.success(`已删除 ${deleted.length} 个历史版本`)
+      },
+    })
   }
 
-  const removePackage = async (item: PackageFile) => {
-    if (
-      !window.confirm(
-        `删除文件 ${item.name}？已被版本或在线更新引用的文件不能删除。`,
-      )
-    )
-      return
-    setBusy('delete-package')
-
-    try {
-      await deletePackage(item.name)
-      setPackages((value) => value.filter(({ name }) => name !== item.name))
-      for (const { key } of INSTALLER_PLATFORMS)
-        if (selected[key] === item.name) selectInstaller(key, '')
-      setUpdates((value) =>
-        Object.fromEntries(
-          Object.entries(value).filter(([, name]) => name !== item.name),
-        ),
-      )
-      message.success(`${item.name} 已删除`)
-    } catch (err) {
-      message.error(alertContext(err))
-    } finally {
-      setBusy('')
-    }
-  }
+  const removePackage = (item: PackageFile) =>
+    setRemoval({
+      action: 'delete-package',
+      title: '删除安装包文件？',
+      description: `${item.name} 将从文件库移除。仍被版本或在线更新引用的文件会保留。`,
+      run: async () => {
+        await deletePackage(item.name)
+        setPackages((value) => value.filter(({ name }) => name !== item.name))
+        for (const { key } of INSTALLER_PLATFORMS)
+          if (selected[key] === item.name) selectInstaller(key, '')
+        setUpdates((value) =>
+          Object.fromEntries(
+            Object.entries(value).filter(([, name]) => name !== item.name),
+          ),
+        )
+        message.success(`${item.name} 已删除`)
+      },
+    })
 
   return (
     <section className="release-page stack">
@@ -369,11 +394,12 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
         <div>
           <h1>{RELEASE_SECTIONS[section]}</h1>
         </div>
-        <a href="/download" target="_blank" rel="noreferrer">
-          查看下载页 ↗
-        </a>
+        <a href="/download">查看下载页</a>
       </div>
-      {section === 'publish' && (
+      {failedList && (
+        <LoadError error={failedList.error} onRetry={failedList.reload} />
+      )}
+      {section === 'publish' && !failedList && (
         <Paper
           variant="outlined"
           component="form"
@@ -645,23 +671,36 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
           </div>
         </Paper>
       )}
-      {section === 'versions' && (
+      {section === 'versions' && !failedList && (
         <ReleaseVersions
           releases={releases}
           selectedHistory={selectedHistory}
           setSelectedHistory={setSelectedHistory}
-          loading={loading}
+          loading={releaseRead.status === 'loading'}
           busy={busy}
           removeRelease={removeRelease}
           removeSelectedHistory={removeSelectedHistory}
         />
       )}
-      {section === 'files' && (
+      {section === 'files' && packageRead.status === 'loading' && (
+        <p className="muted" role="status">
+          正在加载文件…
+        </p>
+      )}
+      {section === 'files' && packageRead.status === 'ready' && (
         <ReleaseFileLibrary
           packages={packages}
           busy={!!busy}
-          loading={loading}
           removePackage={removePackage}
+        />
+      )}
+      {removal && (
+        <ConfirmActionDialog
+          title={removal.title}
+          description={removal.description}
+          busy={!!busy}
+          onCancel={() => setRemoval(null)}
+          onConfirm={confirmRemoval}
         />
       )}
     </section>
