@@ -7,6 +7,7 @@ import DialogTitle from '@mui/material/DialogTitle'
 import List from '@mui/material/List'
 import ListItemButton from '@mui/material/ListItemButton'
 import ListItemText from '@mui/material/ListItemText'
+import Stack from '@mui/material/Stack'
 import { useRef, useState } from 'react'
 
 import { useMessage } from '../../components/message-context'
@@ -16,6 +17,14 @@ import { isSelectableReleaseFile, releasePickerOptions } from './release-files'
 type OpenFilePicker = (
   options: ReturnType<typeof releasePickerOptions>,
 ) => Promise<{ getFile(): Promise<File> }[]>
+
+function isCrossOriginFrame() {
+  try {
+    return window.top?.location.origin !== window.location.origin
+  } catch {
+    return true
+  }
+}
 
 export function PackageUpload({
   label,
@@ -36,17 +45,13 @@ export function PackageUpload({
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const directoryRef = useRef<HTMLInputElement>(null)
-  const [open, setOpen] = useState(false)
   const [useStandardInput, setUseStandardInput] = useState(false)
   const [matches, setMatches] = useState<File[] | null>(null)
   const message = useMessage()
   const description = platform + ' ' + label
   const compatible = (name: string) =>
     isSelectableReleaseFile(name, accept, version, expectedName)
-  const close = () => {
-    setOpen(false)
-    setMatches(null)
-  }
+  const close = () => setMatches(null)
   const take = (file: File) => {
     if (!compatible(file.name)) {
       message.error(
@@ -66,7 +71,12 @@ export function PackageUpload({
 
   const chooseSingleFile = async () => {
     const host = window as Window & { showOpenFilePicker?: OpenFilePicker }
-    if (useStandardInput || !host.isSecureContext || !host.showOpenFilePicker) {
+    if (
+      useStandardInput ||
+      !host.isSecureContext ||
+      !host.showOpenFilePicker ||
+      isCrossOriginFrame()
+    ) {
       inputRef.current?.click()
       return
     }
@@ -83,11 +93,9 @@ export function PackageUpload({
           err.name === 'NotAllowedError' ||
           err.name === 'NotSupportedError')
       ) {
-        // Opening another picker after the await may lose user activation.
         setUseStandardInput(true)
-        message.info(
-          '此浏览器未开放严格文件选择器。请从文件夹筛选，或再次选择单个文件。',
-        )
+        if (navigator.userActivation?.isActive) inputRef.current?.click()
+        else message.info(`请再次点击“${label}”选择文件。`)
       } else {
         message.error('未能读取所选文件，请重新选择。')
       }
@@ -96,19 +104,59 @@ export function PackageUpload({
 
   return (
     <>
-      <Button
-        type="button"
-        variant="outlined"
-        className="package-upload"
-        disabled={disabled}
-        aria-label={description}
-        startIcon={<CloudUploadOutlined />}
-        onClick={() => setOpen(true)}
-      >
-        {label}
-      </Button>
+      <Stack sx={{ minWidth: 0, maxWidth: '100%', alignItems: 'flex-start' }}>
+        <Button
+          type="button"
+          variant="outlined"
+          className="package-upload"
+          disabled={disabled}
+          aria-label={description}
+          startIcon={<CloudUploadOutlined />}
+          onClick={() => void chooseSingleFile()}
+        >
+          {label}
+        </Button>
+        {typeof HTMLInputElement !== 'undefined' &&
+          'webkitdirectory' in HTMLInputElement.prototype && (
+            <Button
+              type="button"
+              size="small"
+              variant="text"
+              disabled={disabled}
+              aria-label={description + '：筛选文件夹'}
+              onClick={() => directoryRef.current?.click()}
+            >
+              筛选文件夹
+            </Button>
+          )}
+      </Stack>
+      <input
+        ref={inputRef}
+        type="file"
+        hidden
+        accept={accept}
+        aria-label={description + '：选择单个文件'}
+        onChange={(e) => {
+          const f = e.currentTarget.files?.[0]
+          e.currentTarget.value = ''
+          if (f) take(f)
+        }}
+      />
+      <input
+        ref={directoryRef}
+        type="file"
+        hidden
+        multiple
+        {...{ webkitdirectory: '' }}
+        aria-label={description + '：选择文件夹'}
+        onChange={(e) => {
+          const files = Array.from(e.currentTarget.files ?? [])
+          e.currentTarget.value = ''
+          setMatches(files.filter((f) => compatible(f.name)))
+        }}
+      />
       <Dialog
-        open={open}
+        open={matches !== null}
         onClose={close}
         fullWidth
         maxWidth="sm"
@@ -116,53 +164,6 @@ export function PackageUpload({
       >
         <DialogTitle>{description}</DialogTitle>
         <DialogContent>
-          <p>
-            {expectedName
-              ? '配套签名：' + expectedName
-              : '版本 ' + version + ' · ' + accept}
-          </p>
-          <div className="row-form">
-            {typeof HTMLInputElement !== 'undefined' &&
-              'webkitdirectory' in HTMLInputElement.prototype && (
-                <Button
-                  variant="contained"
-                  onClick={() => directoryRef.current?.click()}
-                >
-                  从文件夹筛选
-                </Button>
-              )}
-            <Button variant="outlined" onClick={() => void chooseSingleFile()}>
-              选择单个文件
-            </Button>
-          </div>
-          <input
-            ref={inputRef}
-            type="file"
-            hidden
-            accept={accept}
-            aria-label={description + '：选择单个文件'}
-            onChange={(e) => {
-              const f = e.currentTarget.files?.[0]
-              e.currentTarget.value = ''
-              if (f) take(f)
-            }}
-          />
-          <input
-            ref={directoryRef}
-            type="file"
-            hidden
-            multiple
-            {...{ webkitdirectory: '' }}
-            aria-label={description + '：选择文件夹'}
-            onChange={(e) => {
-              setMatches(
-                Array.from(e.currentTarget.files ?? []).filter((f) =>
-                  compatible(f.name),
-                ),
-              )
-              e.currentTarget.value = ''
-            }}
-          />
           {matches &&
             (matches.length ? (
               <List aria-label="匹配的文件">
