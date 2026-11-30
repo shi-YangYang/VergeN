@@ -340,6 +340,61 @@ impl CoreConfigValidator {
         Self::validate_config_internal_outcome(config_path).await
     }
 
+    pub(crate) fn subscription_binary(core: &str) -> Result<std::path::PathBuf> {
+        anyhow::ensure!(
+            crate::config::IVerge::VALID_CLASH_CORES.contains(&core),
+            "Unknown bundled subscription validator"
+        );
+        let exe = tauri::utils::platform::current_exe()?;
+        let dir = exe
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Missing executable directory"))?;
+        #[cfg(test)]
+        let dir = if dir.ends_with("deps") {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+        Ok(dir.join(format!("{core}{}", std::env::consts::EXE_SUFFIX)))
+    }
+
+    /// Parse source nodes without starting the engine, fetching rule assets or logging credentials.
+    pub(crate) async fn accepts_subscription_nodes(
+        binary: &std::path::Path,
+        home: &std::path::Path,
+        yaml: &[u8],
+    ) -> Result<bool> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut command = tokio::process::Command::new(binary);
+        command
+            .arg("-t")
+            .arg("-d")
+            .arg(home)
+            .args(["-f", "-"])
+            .env_remove("CLASH_CONFIG_STRING")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command.spawn()?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let mut input = child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("Missing validator input"))?;
+            input.write_all(yaml).await?;
+            drop(input);
+            let status = child.wait().await?;
+            anyhow::ensure!(status.code().is_some(), "Subscription validator terminated");
+            Ok(status.success())
+        })
+        .await?
+    }
+
     async fn validate_config_internal_outcome(config_path: &str) -> Result<ValidationOutcome> {
         if handle::Handle::global().is_exiting() {
             logging!(info, Type::Validate, "应用正在退出，跳过验证");

@@ -171,6 +171,9 @@ object Clash {
         }
     }
 
+    fun prepareManaged(directory: File, source: String?, ageSecretKey: String?): Boolean =
+        Bridge.prepareManaged(directory.absolutePath, source.orEmpty(), ageSecretKey.orEmpty())
+
     fun queryProviders(): List<Provider> {
         val providers =
             Json.Default.decodeFromString(JsonArray.serializer(), Bridge.nativeQueryProviders())

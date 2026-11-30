@@ -27,6 +27,13 @@ pub(super) fn normalize_profile_home_url(raw: &str) -> Option<String> {
     Some(url.to_string().into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteProfileUsage {
+    Personal,
+    ManagedImport,
+    ManagedRefresh,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PrfItem {
     pub uid: Option<String>,
@@ -253,6 +260,16 @@ impl PrfItem {
         desc: Option<&String>,
         option: Option<&PrfOption>,
     ) -> Result<Self> {
+        Self::from_url_as(url, name, desc, option, RemoteProfileUsage::Personal).await
+    }
+
+    pub(crate) async fn from_url_as(
+        url: &str,
+        name: Option<&String>,
+        desc: Option<&String>,
+        option: Option<&PrfOption>,
+        usage: RemoteProfileUsage,
+    ) -> Result<Self> {
         let with_proxy = option.is_some_and(|o| o.with_proxy.unwrap_or(false));
         let self_proxy = option.is_some_and(|o| o.self_proxy.unwrap_or(false));
         let accept_invalid_certs = option.is_some_and(|o| o.danger_accept_invalid_certs.unwrap_or(false));
@@ -274,7 +291,14 @@ impl PrfItem {
             ProxyType::None
         };
 
-        let url = fix_dirty_url(url)?;
+        let managed = usage != RemoteProfileUsage::Personal;
+        let url = fix_dirty_url(url).map_err(|e| {
+            if managed {
+                anyhow::anyhow!("Invalid managed subscription URL")
+            } else {
+                e
+            }
+        })?;
 
         let resp = match NetworkManager::new()
             .get(
@@ -289,6 +313,9 @@ impl PrfItem {
             Ok(r) => r,
             Err(e) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                if managed {
+                    bail!("Failed to fetch managed subscription");
+                }
                 return Err(e).context("failed to fetch remote profile");
             }
         };
@@ -370,33 +397,37 @@ impl PrfItem {
 
         let data = data.trim_start_matches('\u{feff}');
 
-        let yaml = serde_yaml_ng::from_str::<Mapping>(data).context("the remote profile data is invalid yaml")?;
+        let data = if managed {
+            super::managed_profile::validated_download(data.into()).await?
+        } else {
+            let yaml = serde_yaml_ng::from_str::<Mapping>(data).context("the remote profile data is invalid yaml")?;
+            if !yaml.contains_key("proxies") && !yaml.contains_key("proxy-providers") {
+                bail!("profile does not contain `proxies` or `proxy-providers`");
+            }
+            data.into()
+        };
 
-        if !yaml.contains_key("proxies") && !yaml.contains_key("proxy-providers") {
-            bail!("profile does not contain `proxies` or `proxy-providers`");
-        }
-
-        if merge.is_none() {
+        if usage != RemoteProfileUsage::ManagedRefresh && merge.is_none() {
             let merge_item = &mut Self::from_merge(None);
             profiles::profiles_append_item_safe(merge_item).await?;
             merge = merge_item.uid.clone();
         }
-        if script.is_none() {
+        if usage != RemoteProfileUsage::ManagedRefresh && script.is_none() {
             let script_item = &mut Self::from_script(None);
             profiles::profiles_append_item_safe(script_item).await?;
             script = script_item.uid.clone();
         }
-        if rules.is_none() {
+        if usage != RemoteProfileUsage::ManagedRefresh && rules.is_none() {
             let rules_item = &mut Self::from_rules();
             profiles::profiles_append_item_safe(rules_item).await?;
             rules = rules_item.uid.clone();
         }
-        if proxies.is_none() {
+        if usage != RemoteProfileUsage::ManagedRefresh && proxies.is_none() {
             let proxies_item = &mut Self::from_proxies();
             profiles::profiles_append_item_safe(proxies_item).await?;
             proxies = proxies_item.uid.clone();
         }
-        if groups.is_none() {
+        if usage != RemoteProfileUsage::ManagedRefresh && groups.is_none() {
             let groups_item = &mut Self::from_groups();
             profiles::profiles_append_item_safe(groups_item).await?;
             groups = groups_item.uid.clone();
@@ -425,7 +456,7 @@ impl PrfItem {
             }),
             home,
             updated: Some(chrono::Local::now().timestamp() as usize),
-            file_data: Some(data.into()),
+            file_data: Some(data),
         })
     }
 

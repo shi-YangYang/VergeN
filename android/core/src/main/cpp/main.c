@@ -14,14 +14,15 @@
 JNIEXPORT void JNICALL
 Java_com_github_kr328_clash_core_bridge_Bridge_nativeInit(JNIEnv *env, jobject thiz,
                                                           jstring home,
-                                                          jstring version_name, jint sdk_version) {
+                                                          jstring version_name, jint sdk_version,
+                                                          jboolean tunnel) {
     TRACE_METHOD();
 
     scoped_string _home = get_string(home);
     scoped_string _version_name = get_string(version_name);
     char* _git_version = make_String(GIT_VERSION);
 
-    coreInit(_home, _version_name, _git_version, sdk_version);
+    coreInit(_home, _version_name, _git_version, sdk_version, (int) tunnel);
 }
 
 JNIEXPORT void JNICALL
@@ -251,6 +252,17 @@ Java_com_github_kr328_clash_core_bridge_Bridge_nativeSetAgeSecretKey(JNIEnv *env
     scoped_string _key = get_string(key);
 
     setAgeSecretKey(_key);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_github_kr328_clash_core_bridge_Bridge_nativePrepareManaged(JNIEnv *env, jobject thiz,
+                                                                    jstring path, jstring url, jstring key) {
+    TRACE_METHOD();
+
+    scoped_string _path = get_string(path);
+    scoped_string _url = get_string(url);
+    scoped_string _key = get_string(key);
+    return (jboolean) prepareManaged(_path, _url, _key);
 }
 
 JNIEXPORT jstring JNICALL

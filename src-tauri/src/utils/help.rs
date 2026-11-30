@@ -44,16 +44,18 @@ pub async fn read_mapping(path: &Path) -> Result<Mapping> {
         .map_err(|join| anyhow!("yaml parse task failed: {join}"))?
 }
 
+pub(crate) fn merged_mapping(mut value: Value) -> Result<Mapping> {
+    value.apply_merge().context("failed to apply merge")?;
+    match value {
+        Value::Mapping(map) => Ok(map),
+        _ => bail!("failed to transform to yaml mapping"),
+    }
+}
+
 fn parse_mapping(yaml_str: String, path: PathBuf) -> Result<Mapping> {
     match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml_str) {
-        Ok(mut val) => {
-            val.apply_merge()
-                .with_context(|| format!("failed to apply merge \"{}\"", path.display()))?;
-
-            match val {
-                Value::Mapping(map) => Ok(map),
-                _ => Err(anyhow!("failed to transform to yaml mapping \"{}\"", path.display())),
-            }
+        Ok(value) => {
+            merged_mapping(value).with_context(|| format!("failed to load YAML mapping \"{}\"", path.display()))
         }
         Err(err) => {
             let error_msg = format!("YAML syntax error in {}: {}", path.display(), err);

@@ -1,8 +1,8 @@
 pub(crate) mod notices;
 
 use crate::config::{
-    Config, IProfiles, IVerge, PrfItem, PrfOption, profiles::PROFILE_WRITE_LOCK, profiles::profiles_save_file_safe,
-    profiles_append_item_safe,
+    Config, IProfiles, IVerge, PrfItem, PrfOption, RemoteProfileUsage, managed_profile, profiles::PROFILE_WRITE_LOCK,
+    profiles::profiles_save_file_safe, profiles_append_item_safe,
 };
 use crate::core::notify::{Refresh, announce};
 use anyhow::{Context as _, Result, anyhow};
@@ -307,6 +307,7 @@ async fn persist_verge_change(f: impl FnOnce(&mut IVerge), new_session: bool) ->
 
 async fn clear_tokens() -> Result<()> {
     INITIAL_MANAGED_SYNC_COMPLETE.store(false, Ordering::Release);
+    managed_profile::clear_pending_activation();
     persist_verge_change(
         |d| {
             d.enterprise_display_name = None;
@@ -536,14 +537,15 @@ fn configured_subscriptions(data: &IVerge) -> Vec<SubscriptionOption> {
 
 pub(crate) async fn is_managed_profile(index: &str) -> bool {
     let data = Config::verge().await.data_arc();
-    if data.enterprise_profile_uid.as_deref() == Some(index) {
-        return true;
-    }
     let profiles = Config::profiles().await.data_arc();
+    let Some(server) = data.enterprise_server_url.as_deref() else {
+        return false;
+    };
+    let options = configured_subscriptions(&data);
     profiles.get_item(index).is_ok_and(|item| {
-        configured_subscriptions(&data)
-            .iter()
-            .any(|option| is_managed_subscription_item(item, &normalize_subscription_url(&option.url)))
+        owned_by_server(item, server)
+            || managed_option_for_item(&profiles, item, &options, server).is_some()
+            || retired_legacy_selection(item, &data, &options)
     })
 }
 
@@ -557,10 +559,23 @@ pub(crate) async fn record_managed_profile_selection() -> Result<()> {
         return Ok(());
     };
     let data = Config::verge().await.data_arc();
-    let Some(option) = configured_subscriptions(&data)
-        .into_iter()
-        .find(|option| is_managed_subscription_item(item, &normalize_subscription_url(&option.url)))
-    else {
+    let Some(server) = data.enterprise_server_url.as_deref() else {
+        return Ok(());
+    };
+    let options = configured_subscriptions(&data);
+    let Some(option) = managed_option_for_item(&profiles, item, &options, server) else {
+        // Older clients recorded ordinary imports of the same URL as the company selection.
+        if data.enterprise_profile_uid.as_ref() == Some(uid)
+            && !owned_by_server(item, server)
+            && !retired_legacy_selection(item, &data, &options)
+        {
+            persist_verge_edit(|data| {
+                if data.enterprise_profile_uid.as_ref() == Some(uid) {
+                    data.enterprise_profile_uid = None;
+                }
+            })
+            .await?;
+        }
         return Ok(());
     };
     let url = normalize_subscription_url(&option.url);
@@ -591,6 +606,38 @@ fn owned_by_server(item: &PrfItem, server: &str) -> bool {
         .is_some_and(|suffix| suffix.parse::<i64>().is_ok() || suffix.starts_with("legacy/"))
 }
 
+fn legacy_company_card(item: &PrfItem) -> bool {
+    item.name
+        .as_deref()
+        .is_some_and(|name| name == "公司订阅" || name.starts_with("公司订阅·"))
+}
+
+fn retired_legacy_selection(item: &PrfItem, data: &IVerge, options: &[SubscriptionOption]) -> bool {
+    item.itype.as_deref() == Some("remote")
+        && item.managed_subscription_id.is_none()
+        && legacy_company_card(item)
+        && item
+            .uid
+            .as_ref()
+            .is_some_and(|uid| data.enterprise_profile_uid.as_ref() == Some(uid))
+        && !options
+            .iter()
+            .any(|option| is_managed_subscription_item(item, &normalize_subscription_url(&option.url)))
+}
+
+pub(super) async fn managed_download_usage(item: &PrfItem) -> RemoteProfileUsage {
+    if item.managed_subscription_id.is_some() {
+        return RemoteProfileUsage::ManagedRefresh;
+    }
+    if legacy_company_card(item)
+        && let Some(uid) = &item.uid
+        && is_managed_profile(uid).await
+    {
+        return RemoteProfileUsage::ManagedRefresh;
+    }
+    RemoteProfileUsage::Personal
+}
+
 async fn remember_legacy_managed_profiles(previous: &IVerge, server: &str) -> Result<()> {
     if previous
         .enterprise_server_url
@@ -605,33 +652,32 @@ async fn remember_legacy_managed_profiles(previous: &IVerge, server: &str) -> Re
     Config::profiles()
         .await
         .with_data_modify(|mut profiles| async move {
-            let mut changed = false;
-            for item in profiles.items.iter_mut().flatten() {
-                if item.itype.as_deref() != Some("remote") || item.managed_subscription_id.is_some() {
-                    continue;
+            let bindings: Vec<_> = profiles
+                .items
+                .iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    let uid = item.uid.as_ref()?;
+                    if item.managed_subscription_id.is_some() || !legacy_company_card(item) {
+                        return None;
+                    }
+                    let option = managed_option_for_item(&profiles, item, &options, server);
+                    if option.is_none() && !retired_legacy_selection(item, previous, &options) {
+                        return None;
+                    }
+                    let key = option
+                        .and_then(|option| managed_subscription_key(server, option))
+                        .unwrap_or_else(|| format!("{}/legacy/{uid}", server.trim_end_matches('/')).into());
+                    Some((index, key))
+                })
+                .collect();
+            if !bindings.is_empty()
+                && let Some(items) = profiles.items.as_mut()
+            {
+                for (index, key) in bindings {
+                    items[index].managed_subscription_id = Some(key);
                 }
-                let option = options
-                    .iter()
-                    .find(|option| is_managed_subscription_item(item, &normalize_subscription_url(&option.url)));
-                let owned = item
-                    .uid
-                    .as_ref()
-                    .is_some_and(|uid| previous.enterprise_profile_uid.as_ref() == Some(uid))
-                    || (option.is_some()
-                        && item
-                            .name
-                            .as_deref()
-                            .is_some_and(|name| name == "公司订阅" || name.starts_with("公司订阅·")));
-                if owned && let Some(uid) = item.uid.as_ref() {
-                    item.managed_subscription_id = Some(
-                        option
-                            .and_then(|option| managed_subscription_key(server, option))
-                            .unwrap_or_else(|| format!("{}/legacy/{uid}", server.trim_end_matches('/')).into()),
-                    );
-                    changed = true;
-                }
-            }
-            if changed {
                 profiles.save_file().await?;
             }
             Ok((profiles, ()))
@@ -706,17 +752,72 @@ fn matches_managed_profile(
             return false;
         }
     }
-    let legacy_company_card = item
-        .name
-        .as_deref()
-        .is_some_and(|name| name == "公司订阅" || name.starts_with("公司订阅·"));
-    (legacy_company_card && is_managed_subscription_item(item, &normalize_subscription_url(&subscription.url)))
+    (legacy_company_card(item) && is_managed_subscription_item(item, &normalize_subscription_url(&subscription.url)))
         || (unique_name
             && !subscription.name.trim().is_empty()
             && item.name.as_deref() == Some(format!("公司订阅·{}", subscription.name.trim()).as_str()))
 }
 
-async fn import_managed_profile(subscription: &SubscriptionOption) -> Result<(SmartString, bool, Vec<SmartString>)> {
+fn matching_managed_uids(
+    profiles: &IProfiles,
+    subscription: &SubscriptionOption,
+    options: &[SubscriptionOption],
+    server: &str,
+) -> (Option<SmartString>, Vec<SmartString>) {
+    let key = managed_subscription_key(server, subscription);
+    // Legacy cards have no ID. Adopt their company name only when it is unambiguous.
+    let unique_name = options
+        .iter()
+        .filter(|option| option.name.trim() == subscription.name.trim())
+        .count()
+        == 1;
+    let items = profiles.items.as_deref().unwrap_or_default();
+    let already_bound = key.as_ref().is_some_and(|key| {
+        items
+            .iter()
+            .any(|item| item.itype.as_deref() == Some("remote") && item.managed_subscription_id.as_ref() == Some(key))
+    });
+    let mut matches: Vec<SmartString> = items
+        .iter()
+        .filter(|item| !already_bound || item.managed_subscription_id == key)
+        .filter(|item| matches_managed_profile(item, subscription, key.as_ref(), server, unique_name))
+        .filter_map(|item| item.uid.clone())
+        .collect();
+    let uid = (!matches.is_empty()).then(|| {
+        let active = matches
+            .iter()
+            .position(|uid| profiles.current.as_ref() == Some(uid))
+            .unwrap_or(0);
+        matches.remove(active)
+    });
+    (uid, matches)
+}
+
+fn managed_option_for_item<'a>(
+    profiles: &IProfiles,
+    item: &PrfItem,
+    options: &'a [SubscriptionOption],
+    server: &str,
+) -> Option<&'a SubscriptionOption> {
+    let uid = item.uid.as_ref()?;
+    if item.itype.as_deref() != Some("remote") || (item.managed_subscription_id.is_none() && !legacy_company_card(item))
+    {
+        return None;
+    }
+    options.iter().find(|option| {
+        let (primary, duplicates) = matching_managed_uids(profiles, option, options, server);
+        primary.as_ref() == Some(uid) || duplicates.contains(uid)
+    })
+}
+
+async fn import_managed_profile(subscription: &SubscriptionOption) -> Result<(SmartString, Vec<SmartString>)> {
+    import_managed_profile_for(subscription, None).await
+}
+
+async fn import_managed_profile_for(
+    subscription: &SubscriptionOption,
+    requested: Option<&SmartString>,
+) -> Result<(SmartString, Vec<SmartString>)> {
     let subscription_url = normalize_subscription_url(&subscription.url);
     let name: SmartString = if subscription.name.trim().is_empty() {
         "公司订阅".into()
@@ -724,51 +825,42 @@ async fn import_managed_profile(subscription: &SubscriptionOption) -> Result<(Sm
         format!("公司订阅·{}", subscription.name.trim()).into()
     };
     let data = Config::verge().await.data_arc();
-    let key = managed_subscription_key(data.enterprise_server_url.as_deref().unwrap_or_default(), subscription);
-    // Legacy cards have no ID. Adopt their company name only when it is unambiguous.
-    let unique_name = configured_subscriptions(&data)
-        .iter()
-        .filter(|option| option.name.trim() == subscription.name.trim())
-        .count()
-        == 1;
+    let server = data.enterprise_server_url.as_deref().unwrap_or_default();
+    let key = managed_subscription_key(server, subscription);
     let _write_guard = PROFILE_WRITE_LOCK.lock().await;
     let profiles = Config::profiles().await;
     let snapshot = profiles.data_arc();
-    let matches: Vec<SmartString> = snapshot
-        .items
-        .as_ref()
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            matches_managed_profile(
-                item,
-                subscription,
-                key.as_ref(),
-                data.enterprise_server_url.as_deref().unwrap_or_default(),
-                unique_name,
-            )
-        })
-        .filter_map(|item| item.uid.clone())
-        .collect();
-    let uid = snapshot
-        .current
-        .as_ref()
-        .filter(|uid| matches.contains(uid))
-        .cloned()
-        .or_else(|| matches.first().cloned());
-    let mut active_source_changed = false;
-    let mut duplicates = Vec::new();
+    let (uid, duplicates) = matching_managed_uids(&snapshot, subscription, &configured_subscriptions(&data), server);
+    let uid = match requested {
+        Some(requested) => {
+            anyhow::ensure!(
+                uid.as_ref() == Some(requested) || duplicates.contains(requested),
+                "Managed profile selection changed"
+            );
+            Some(requested.clone())
+        }
+        None => uid,
+    };
     let uid = if let Some(uid) = uid {
         let previous = snapshot.get_item(&uid)?;
         let source_changed =
             previous.url.as_deref().map(normalize_subscription_url).as_deref() != Some(subscription_url.as_str());
-        let mut downloaded = if source_changed {
-            Some(PrfItem::from_url(&subscription_url, Some(&name), None, previous.option.as_ref()).await?)
+        let needs_download = source_changed || !managed_profile::is_healthy(previous.file.as_deref()).await?;
+        let mut downloaded = if needs_download {
+            Some(
+                PrfItem::from_url_as(
+                    &subscription_url,
+                    Some(&name),
+                    None,
+                    previous.option.as_ref(),
+                    RemoteProfileUsage::ManagedRefresh,
+                )
+                .await?,
+            )
         } else {
             None
         };
-        duplicates = matches.into_iter().filter(|candidate| candidate != &uid).collect();
-        if source_changed || previous.name.as_ref() != Some(&name) || previous.managed_subscription_id != key {
+        if needs_download || previous.name.as_ref() != Some(&name) || previous.managed_subscription_id != key {
             profiles
                 .with_data_modify(|mut candidate| async {
                     let item = candidate
@@ -779,15 +871,21 @@ async fn import_managed_profile(subscription: &SubscriptionOption) -> Result<(Sm
                     item.name = Some(name);
                     item.managed_subscription_id = key;
                     if let Some(ref mut downloaded) = downloaded {
-                        item.url = downloaded.url.clone();
-                        candidate.update_item(&uid, downloaded).await?;
+                        if source_changed {
+                            item.url = downloaded.url.clone();
+                        } else {
+                            downloaded.url = item.url.clone();
+                        }
+                        candidate
+                            .update_item(&uid, downloaded, RemoteProfileUsage::ManagedRefresh)
+                            .await?;
+                    } else {
+                        candidate.save_file().await?;
                     }
-                    candidate.save_file().await?;
                     Ok((candidate, ()))
                 })
                 .await?;
         }
-        active_source_changed = source_changed && snapshot.current.as_ref() == Some(&uid);
         uid
     } else {
         let option = PrfOption {
@@ -797,24 +895,78 @@ async fn import_managed_profile(subscription: &SubscriptionOption) -> Result<(Sm
             timeout_seconds: Some(30),
             ..PrfOption::default()
         };
-        let mut item = PrfItem::from_url(&subscription_url, Some(&name), None, Some(&option)).await?;
+        let mut item = PrfItem::from_url_as(
+            &subscription_url,
+            Some(&name),
+            None,
+            Some(&option),
+            RemoteProfileUsage::ManagedImport,
+        )
+        .await?;
         item.managed_subscription_id = key;
         profiles_append_item_safe(&mut item).await?;
         profiles_save_file_safe().await?;
-        item.uid.ok_or_else(|| anyhow!("导入公司订阅失败: 未生成配置 ID"))?
+        let uid = item.uid.ok_or_else(|| anyhow!("导入公司订阅失败: 未生成配置 ID"))?;
+        if snapshot.current.is_none() {
+            managed_profile::source_committed(profiles.data_arc().current.as_ref(), &uid);
+        }
+        uid
     };
     drop(_write_guard);
     announce(Refresh::Profiles);
-    Ok((uid, active_source_changed, duplicates))
+    Ok((uid, duplicates))
 }
 
-fn missing_managed_profiles(subscriptions: &[SubscriptionOption], profiles: &IProfiles) -> bool {
-    subscriptions.iter().any(|subscription| {
-        !profiles.items.as_ref().into_iter().flatten().any(|item| {
-            is_managed_subscription_item(item, &normalize_subscription_url(&subscription.url))
-                && (subscription.id.is_none() || item.managed_subscription_id.is_some())
-        })
-    })
+/// The card list and tray address a UID, not a URL. Repair precisely that card before switching.
+pub(crate) async fn repair_managed_selection(uid: &SmartString) -> Result<()> {
+    let profiles = Config::profiles().await;
+    let snapshot = profiles.data_arc();
+    let selected = snapshot.get_item(uid)?;
+    if selected.itype.as_deref() != Some("remote")
+        || (selected.managed_subscription_id.is_none() && !legacy_company_card(selected))
+    {
+        return Ok(());
+    }
+    let _sync_guard = MANAGED_SYNC_LOCK.lock().await;
+    let data = Config::verge().await.data_arc();
+    let Some(server) = data.enterprise_server_url.as_deref() else {
+        return Ok(());
+    };
+    let subscriptions = configured_subscriptions(&data);
+    let snapshot = profiles.data_arc();
+    let item = snapshot.get_item(uid)?;
+    if let Some(subscription) = managed_option_for_item(&snapshot, item, &subscriptions, server) {
+        import_managed_profile_for(subscription, Some(uid)).await?;
+        return Ok(());
+    }
+    if owned_by_server(item, server) || retired_legacy_selection(item, &data, &subscriptions) {
+        anyhow::ensure!(
+            managed_profile::is_healthy(item.file.as_deref()).await?,
+            "No enabled company source for the selected card"
+        );
+    }
+    Ok(())
+}
+
+async fn managed_profiles_need_sync(server: &str, subscriptions: &[SubscriptionOption], profiles: &IProfiles) -> bool {
+    if managed_profile::activation_pending(profiles.current.as_ref()) {
+        return true;
+    }
+    for subscription in subscriptions {
+        let (uid, duplicates) = matching_managed_uids(profiles, subscription, subscriptions, server);
+        let Some(item) = uid.as_ref().and_then(|uid| profiles.get_item(uid).ok()) else {
+            return true;
+        };
+        if !duplicates.is_empty()
+            || !is_managed_subscription_item(item, &normalize_subscription_url(&subscription.url))
+            || managed_subscription_key(server, subscription)
+                .is_some_and(|key| item.managed_subscription_id.as_ref() != Some(&key))
+            || !managed_profile::is_healthy(item.file.as_deref()).await.unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn current_profile_uid(profiles: &IProfiles) -> Option<SmartString> {
@@ -858,13 +1010,11 @@ async fn sync_managed_profiles(activate_current: bool) -> Result<bool> {
         .collect();
     let mut imported = Vec::new();
     let mut failures = Vec::new();
-    let mut active_source_changed = false;
     for subscription in &subscriptions {
         match import_managed_profile(subscription).await {
-            Ok((uid, changed, duplicates)) => {
+            Ok((uid, duplicates)) => {
                 known.extend(duplicates);
                 imported.push(uid);
-                active_source_changed |= changed;
             }
             Err(error) => {
                 logging!(warn, Type::Cmd, "managed profile import failed: {error:#}");
@@ -872,17 +1022,27 @@ async fn sync_managed_profiles(activate_current: bool) -> Result<bool> {
             }
         }
     }
-    anyhow::ensure!(failures.is_empty(), "部分公司订阅同步失败: {}", failures.join("、"));
-    let obsolete = obsolete_managed_profiles(&known, &imported);
     let profiles = Config::profiles().await.data_arc();
+    let pending = managed_profile::activation_pending(profiles.current.as_ref());
+    if !failures.is_empty() {
+        // Never retire the failing card. An independently repaired active source is ready to apply.
+        if pending && profiles.current.as_ref().is_some_and(|uid| imported.contains(uid)) {
+            activate_managed_profile(None, Some(&profiles.current)).await?;
+        }
+        anyhow::bail!("部分公司订阅同步失败: {}", failures.join("、"));
+    }
+    let obsolete = obsolete_managed_profiles(&known, &imported);
     let data = Config::verge().await.data_arc();
-    let current = retained_profile_uid(&profiles, &subscriptions, data.enterprise_profile_uid.as_ref())
-        .filter(|uid| !obsolete.contains(uid));
+    let remembered = data.enterprise_profile_uid.as_ref().filter(|uid| known.contains(*uid));
+    let current = retained_profile_uid(&profiles, &subscriptions, remembered).filter(|uid| !obsolete.contains(uid));
     let mut activated = false;
     // The first append assigns current without applying its runtime; existing choices stay active.
-    if activate_current || active_source_changed || !had_current || current.is_none() {
-        if let Some(uid) = current.or_else(|| imported.first().cloned()) {
-            activate_managed_profile(uid).await?;
+    if activate_current || pending || !had_current || current.is_none() {
+        if current.is_some() {
+            activate_managed_profile(None, Some(&profiles.current)).await?;
+            activated = true;
+        } else if let Some(uid) = imported.first() {
+            activate_managed_profile(Some(uid.clone()), Some(&profiles.current)).await?;
             activated = true;
         }
     } else {
@@ -896,10 +1056,16 @@ async fn sync_managed_profiles(activate_current: bool) -> Result<bool> {
     Ok(activated || !imported.is_empty())
 }
 
-async fn activate_managed_profile(uid: SmartString) -> Result<()> {
-    let outcome = crate::cmd::patch_profiles_config_by_profile_index(uid)
-        .await
-        .map_err(|failure| anyhow!("切换公司订阅失败: {failure}"))?;
+async fn activate_managed_profile(
+    current: Option<SmartString>,
+    if_current: Option<&Option<SmartString>>,
+) -> Result<()> {
+    let outcome = crate::cmd::apply_profile_selection(
+        IProfiles { current, items: None },
+        crate::cmd::SelectionOrigin::Provisioned(if_current),
+    )
+    .await
+    .map_err(|failure| anyhow!("切换公司订阅失败: {failure}"))?;
     if !outcome.is_valid() {
         return Err(anyhow!("激活公司订阅失败: {outcome}"));
     }
@@ -924,8 +1090,8 @@ pub async fn select_managed_subscription(url: &str) -> Result<EnterpriseSession>
         .iter()
         .find(|option| normalize_subscription_url(&option.url) == url)
         .ok_or_else(|| anyhow!("该订阅已不可用，请同步后再选择"))?;
-    let (uid, _, _) = import_managed_profile(subscription).await?;
-    activate_managed_profile(uid).await?;
+    let (uid, _) = import_managed_profile(subscription).await?;
+    activate_managed_profile(Some(uid), None).await?;
     let data = Config::verge().await.data_arc();
     Ok(session_from(&data, true))
 }
@@ -981,10 +1147,10 @@ mod subscription_tests {
 
     #[test]
     fn ordinary_heartbeats_do_not_repeat_successful_cleanup() {
-        assert!(managed_sync_needed(false, Some(3), 3, false));
-        assert!(!managed_sync_needed(true, Some(3), 3, false));
-        assert!(managed_sync_needed(true, Some(3), 4, false));
-        assert!(managed_sync_needed(true, Some(3), 3, true));
+        assert!(bootstrap_changed(false, Some(3), Some(3)));
+        assert!(!bootstrap_changed(true, Some(3), Some(3)));
+        assert!(bootstrap_changed(true, Some(3), Some(4)));
+        assert!(!bootstrap_changed(true, Some(3), None));
     }
 
     #[test]
@@ -1085,7 +1251,7 @@ mod subscription_tests {
     }
 
     #[test]
-    fn cached_options_detect_unimported_cards_even_without_revision_change() {
+    fn matching_cached_options_does_not_adopt_a_personal_card_sharing_the_url() {
         let subscriptions = vec![
             SubscriptionOption {
                 id: None,
@@ -1102,12 +1268,21 @@ mod subscription_tests {
             current: Some("one".into()),
             items: Some(vec![remote("one", "https://example.test/one/")]),
         };
-        assert!(missing_managed_profiles(&subscriptions, &profiles));
-        profiles
-            .items
-            .get_or_insert_with(Vec::new)
-            .push(remote("two", "https://example.test/two"));
-        assert!(!missing_managed_profiles(&subscriptions, &profiles));
+        let server = "https://ops.example.test";
+        assert!(
+            matching_managed_uids(&profiles, &subscriptions[0], &subscriptions, server)
+                .0
+                .is_none()
+        );
+        let mut company = remote("two", "https://example.test/two");
+        company.name = Some("公司订阅·Two".into());
+        profiles.items.get_or_insert_with(Vec::new).push(company);
+        assert_eq!(
+            matching_managed_uids(&profiles, &subscriptions[1], &subscriptions, server)
+                .0
+                .as_deref(),
+            Some("two")
+        );
         assert_eq!(current_profile_uid(&profiles).as_deref(), Some("one"));
         profiles.current = Some("two".into());
         assert_eq!(current_profile_uid(&profiles).as_deref(), Some("two"));
@@ -1799,8 +1974,8 @@ struct HeartbeatResponse {
     config_version: Option<i64>,
 }
 
-fn managed_sync_needed(initial_complete: bool, stored: Option<i64>, remote: i64, missing: bool) -> bool {
-    !initial_complete || stored != Some(remote) || missing
+fn bootstrap_changed(initial_complete: bool, stored: Option<i64>, remote: Option<i64>) -> bool {
+    !initial_complete || remote.is_some_and(|version| stored != Some(version))
 }
 
 async fn heartbeat_once() -> Result<bool> {
@@ -1836,17 +2011,23 @@ async fn heartbeat_once() -> Result<bool> {
     if !(body.ok) {
         return Ok(false);
     }
-    if let Some(remote) = body.config_version {
-        let _sync_guard = MANAGED_SYNC_LOCK.lock().await;
-        let current = Config::verge().await.data_arc();
-        let profiles = Config::profiles().await.data_arc();
-        if managed_sync_needed(
-            INITIAL_MANAGED_SYNC_COMPLETE.load(Ordering::Acquire),
-            current.enterprise_config_version,
-            remote,
-            missing_managed_profiles(&configured_subscriptions(&current), &profiles),
-        ) {
-            sync_locked().await?;
+    let _sync_guard = MANAGED_SYNC_LOCK.lock().await;
+    let current = Config::verge().await.data_arc();
+    if bootstrap_changed(
+        INITIAL_MANAGED_SYNC_COMPLETE.load(Ordering::Acquire),
+        current.enterprise_config_version,
+        body.config_version,
+    ) || managed_profiles_need_sync(
+        &server,
+        &configured_subscriptions(&current),
+        &Config::profiles().await.data_arc(),
+    )
+    .await
+    {
+        sync_locked().await?;
+        if let Some(remote) = body.config_version
+            && current.enterprise_config_version != Some(remote)
+        {
             persist_verge_edit(|d| d.enterprise_config_version = Some(remote)).await?;
         }
     }

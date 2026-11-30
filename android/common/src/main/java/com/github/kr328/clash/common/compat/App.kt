@@ -6,6 +6,7 @@ import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
 import com.github.kr328.clash.common.log.Log
+import java.io.File
 
 val Application.currentProcessName: String
     get() {
@@ -17,7 +18,10 @@ val Application.currentProcessName: String
         } catch (throwable: Throwable) {
             Log.w("Resolve process name: $throwable")
 
-            packageName
+            // Android before P exposes the process name in argv[0], even without hidden APIs.
+            runCatching {
+                File("/proc/self/cmdline").bufferedReader().use { it.readLine()?.substringBefore('\u0000') }
+            }.getOrNull()?.takeIf { it.isNotEmpty() } ?: packageName
         }
     }
 
