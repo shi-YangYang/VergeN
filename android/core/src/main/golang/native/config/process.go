@@ -17,8 +17,6 @@ import (
 )
 
 var processors = []processor{
-	patchExternalController, // must before patchOverride, so we only apply ExternalController in Override settings
-	patchOverride,
 	patchGeneral,
 	patchProfile,
 	patchDns,
@@ -134,7 +132,11 @@ func validConfig(cfg *config.RawConfig, _ string) error {
 	return nil
 }
 
-func process(cfg *config.RawConfig, profileDir string) error {
+func process(cfg *config.RawConfig, profileDir string, withOverrides bool) error {
+	patchExternalController(cfg, profileDir)
+	if withOverrides {
+		patchOverride(cfg, profileDir)
+	}
 	for _, p := range processors {
 		if err := p(cfg, profileDir); err != nil {
 			return err

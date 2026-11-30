@@ -23,6 +23,14 @@ type ageKeyPair struct {
 	PublicKey string `json:"publicKey"`
 }
 
+//export prepareManaged
+func prepareManaged(path, url, key C.c_string) C.int {
+	if config.PrepareManaged(C.GoString(path), C.GoString(url), C.GoString(key)) != nil {
+		return 0
+	}
+	return 1
+}
+
 //export fetchAndValid
 func fetchAndValid(callback unsafe.Pointer, path, url C.c_string, force C.int) {
 	go func(path, url string, callback unsafe.Pointer) {

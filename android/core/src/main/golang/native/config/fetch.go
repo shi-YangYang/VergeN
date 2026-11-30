@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cfa/native/app"
@@ -43,6 +44,10 @@ func openUrl(ctx context.Context, url string) (io.ReadCloser, fetchHeader, error
 
 	if err != nil {
 		return nil, fetchHeader{}, err
+	}
+	if response.StatusCode/100 != 2 {
+		response.Body.Close()
+		return nil, fetchHeader{}, fmt.Errorf("subscription fetch returned HTTP %d", response.StatusCode)
 	}
 
 	return response.Body, fetchHeader{
@@ -89,9 +94,10 @@ func writeFile(file string, reader io.Reader) error {
 		return err
 	}
 
-	defer f.Close()
-
 	_, err = io.Copy(f, reader)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		_ = os.Remove(file)
 	}
@@ -154,9 +160,29 @@ func FetchAndValid(
 	force bool,
 	reportStatus func(string),
 ) error {
+	return fetchAndValid(path, url, force, false, reportStatus)
+}
+
+// This entry point runs in the app process, not the process hosting the live tunnel.
+// Mihomo's parser and age support both use process-global state.
+var managedCheckLock sync.Mutex
+
+func PrepareManaged(path, url, key string) error {
+	managedCheckLock.Lock()
+	defer managedCheckLock.Unlock()
+	if key != "" {
+		SetGlobalSecretKeys(key)
+	} else {
+		SetGlobalSecretKeys()
+	}
+	defer SetGlobalSecretKeys()
+	return fetchAndValid(path, url, url != "", true, func(string) {})
+}
+
+func fetchAndValid(path, url string, force, managed bool, reportStatus func(string)) error {
 	configPath := P.Join(path, "config.yaml")
 
-	if _, err := os.Stat(configPath); os.IsNotExist(err) || force {
+	if _, err := os.Stat(configPath); force || (!managed && os.IsNotExist(err)) {
 		url, err := U.Parse(url)
 		if err != nil {
 			return err
@@ -181,12 +207,24 @@ func FetchAndValid(
 
 	defer runtime.GC()
 
-	rawCfg, err := UnmarshalAndPatch(path)
+	// A broken global override must not make a healthy company file look damaged.
+	rawCfg, err := unmarshalAndPatch(path, !managed)
 	if err != nil {
 		return err
 	}
 
+	var providerErr error
 	forEachProviders(rawCfg, func(index int, total int, name string, provider map[string]any, prefix string) {
+		if managed && !force {
+			// Remote provider caches are optional at rest. Local-only providers aren't.
+			if provider["type"] == "file" {
+				path, _ := provider["path"].(string)
+				if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+					providerErr = fmt.Errorf("missing file for provider %s", name)
+				}
+			}
+			return
+		}
 		bytes, _ := json.Marshal(&Status{
 			Action:      "FetchProviders",
 			Args:        []string{name},
@@ -196,26 +234,31 @@ func FetchAndValid(
 
 		reportStatus(string(bytes))
 
-		u, uok := provider["url"]
-		p, pok := provider["path"]
+		us, uok := provider["url"].(string)
+		ps, pok := provider["path"].(string)
 
-		if !uok || !pok {
+		if !pok {
+			if managed && provider["type"] == "file" {
+				providerErr = fmt.Errorf("missing path for provider %s", name)
+			}
 			return
 		}
 
-		us, uok := u.(string)
-		ps, pok := p.(string)
-
-		if !uok || !pok {
+		if info, err := os.Stat(ps); err == nil && (!managed || (info.Mode().IsRegular() && info.Size() > 0)) {
 			return
 		}
-
-		if _, err := os.Stat(ps); err == nil {
+		if !uok || us == "" {
+			if managed && provider["type"] == "file" {
+				providerErr = fmt.Errorf("missing file for provider %s", name)
+			}
 			return
 		}
 
 		url, err := U.Parse(us)
 		if err != nil {
+			if managed {
+				providerErr = err
+			}
 			return
 		}
 
@@ -235,8 +278,17 @@ func FetchAndValid(
 			}
 		}
 
-		_, _ = fetch(url, ps)
+		if _, err = fetch(url, ps); managed {
+			if err != nil {
+				providerErr = err
+			} else if info, err := os.Stat(ps); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				providerErr = fmt.Errorf("empty file for provider %s", name)
+			}
+		}
 	})
+	if providerErr != nil {
+		return providerErr
+	}
 
 	bytes, _ := json.Marshal(&Status{
 		Action:      "Verifying",

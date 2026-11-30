@@ -1,6 +1,7 @@
 package io.github.vergen.android.enterprise
 
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -26,12 +27,21 @@ class EnterpriseCoordinator(
     private val apiHolder: EnterpriseApiHolder,
     private val session: EnterpriseSession,
     private val appVersion: String,
-    private val onSyncRequired: suspend (Boolean) -> Boolean,
+    private val onSyncRequired: suspend (generation: Long, heartbeatVersion: String?) -> Boolean,
     private val onSessionCleared: suspend () -> Unit = {},
 ) {
     private val running = AtomicReference<CoroutineScope?>(null)
     private val authorLock = Mutex()
-    private var initialSyncComplete = false
+    private val generation = AtomicLong()
+    val sessionGeneration: Long get() = generation.get()
+    fun needsProfileSync(version: String?): Boolean =
+        !version.isNullOrEmpty() && version != session.load().configVersion
+
+    suspend fun profilesApplied(owner: Long, version: String?): Boolean = authorLock.withLock {
+        if (sessionGeneration != owner) return@withLock false
+        if (needsProfileSync(version)) session.update(configVersion = version)
+        true
+    }
 
     fun start(scope: CoroutineScope) {
         if (!running.compareAndSet(null, scope)) return
@@ -46,20 +56,16 @@ class EnterpriseCoordinator(
     /** Returns true when local state matched the server (nothing to re-sync). */
     suspend fun tick(): Boolean {
         val api = apiHolder.api ?: return false
+        val owner = sessionGeneration
         return try {
             val serverVersion = author { token ->
                 val stored = session.load()
                 val response = api.heartbeat(token, appVersion, stored.configVersion.orEmpty())
                 response.configVersion
             }
-            val revisionChanged = !serverVersion.isNullOrEmpty() && serverVersion != stored()
-            if (!initialSyncComplete || revisionChanged) {
-                // Sync calls author again, so it must run outside authorLock.
-                if (!onSyncRequired(revisionChanged)) return false
-                initialSyncComplete = true
-                if (!serverVersion.isNullOrEmpty()) session.update(configVersion = serverVersion)
-            }
-            true
+            if (sessionGeneration != owner) return false
+            // Reconciliation can request another authorized bootstrap; don't hold authorLock here.
+            onSyncRequired(owner, serverVersion?.takeIf { it.isNotEmpty() })
         } catch (e: ApiError) {
             when (e.kind) {
                 ErrorKind.BAD_CREDENTIALS, ErrorKind.FORBIDDEN -> false
@@ -73,23 +79,17 @@ class EnterpriseCoordinator(
         val api = apiHolder.api
             ?: throw ApiError(ErrorKind.NETWORK)
         val login = withContext(Dispatchers.IO) { api.login(username, password) }
-        session.updateUser(login.user ?: EnterpriseUser(username = username))
-        session.update(
-            accessToken = login.accessToken,
-            refreshToken = login.refreshToken,
-        )
-        val bootstrap = withContext(Dispatchers.IO) { api.bootstrap(login.accessToken) }
-        session.updateUser(bootstrap.user)
-        bootstrap.configVersion?.let { session.update(configVersion = it) }
-        return bootstrap.subscriptions
+        signInWithTokens(login.accessToken, login.refreshToken, login.user ?: EnterpriseUser(username = username))
+        return syncNow()
     }
 
     /** Accepts a token pair minted by the DingTalk QR flow. */
-    fun signInWithTokens(
+    suspend fun signInWithTokens(
         accessToken: String,
         refreshToken: String,
         user: EnterpriseUser? = null,
-    ) {
+    ) = authorLock.withLock {
+        generation.incrementAndGet()
         session.updateUser(user)
         session.update(
             accessToken = accessToken,
@@ -101,7 +101,6 @@ class EnterpriseCoordinator(
         val token = authorLock.withLock {
             val refresh = session.load().refreshToken
             clearSession()
-            initialSyncComplete = false
             refresh
         }
         if (token != null) withContext(Dispatchers.IO) {
@@ -110,19 +109,21 @@ class EnterpriseCoordinator(
     }
 
     private suspend fun clearSession() {
+        generation.incrementAndGet()
         session.clear()
         onSessionCleared()
     }
 
     /** Pull bootstrap only (offline-safe); used after app start with a session. */
-    suspend fun syncNow(): List<BootstrapSubscription> {
+    suspend fun syncNow(): List<BootstrapSubscription> = profileBootstrap().subscriptions
+
+    suspend fun profileBootstrap(): BootstrapResponse {
         val api = apiHolder.api ?: throw ApiError(ErrorKind.NETWORK)
         return withContext(Dispatchers.IO) {
             author { token ->
                 val bootstrap = api.bootstrap(token)
                 session.updateUser(bootstrap.user)
-                bootstrap.configVersion?.let { session.update(configVersion = it) }
-                bootstrap.subscriptions
+                bootstrap
             }
         }
     }
@@ -200,8 +201,6 @@ class EnterpriseCoordinator(
                 }
             }
         }
-
-    private fun stored(): String? = session.load().configVersion
 
     private companion object {
         const val HEARTBEAT_MILLIS = 5L * 60 * 1000

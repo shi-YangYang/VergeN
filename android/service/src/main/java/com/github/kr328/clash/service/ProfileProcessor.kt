@@ -11,12 +11,14 @@ import com.github.kr328.clash.service.data.Pending
 import com.github.kr328.clash.service.data.PendingDao
 import com.github.kr328.clash.service.model.Profile
 import com.github.kr328.clash.service.remote.IFetchObserver
+import com.github.kr328.clash.service.remote.IManagedProfileVerifier
 import com.github.kr328.clash.service.store.ServiceStore
 import com.github.kr328.clash.service.util.importedDir
 import com.github.kr328.clash.service.util.pendingDir
 import com.github.kr328.clash.service.util.processingDir
 import com.github.kr328.clash.service.util.sendProfileChanged
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,6 +28,54 @@ import java.util.concurrent.TimeUnit
 object ProfileProcessor {
     private val profileLock = Mutex()
     private val processLock = Mutex()
+    private data class Verified(val digest: List<Byte>, val source: String, val key: String?)
+    private val verified = object : LinkedHashMap<UUID, Verified>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<UUID, Verified>?) = size > 32
+    }
+
+    internal suspend fun <T> editProfile(block: suspend () -> T): T = profileLock.withLock { block() }
+
+    suspend fun repairManaged(
+        context: Context, uuid: UUID, source: String, verifier: IManagedProfileVerifier,
+    ): Boolean = withContext(Dispatchers.IO) {
+        processLock.withLock process@{
+            if (!verifier.isCurrent()) return@process false
+            val snapshot = ImportedDao().queryByUUID(uuid) ?: return@process false
+            if (snapshot.type != Profile.Type.Url || snapshot.source != source || PendingDao().exists(uuid)) {
+                return@process false
+            }
+            val live = context.importedDir.resolve(uuid.toString())
+            val prior = ManagedProfileFiles.digest(live)
+            if (prior != null) {
+                val stamp = Verified(prior, source, snapshot.ageSecretKey)
+                if (verified[uuid] == stamp) return@process true
+                if (verifier.prepare(live.path, snapshot.ageSecretKey, false)) {
+                    verified[uuid] = stamp
+                    return@process true
+                }
+            }
+
+            // The verifier lives in another process and can outlive this service instance.
+            val staging = context.cacheDir.resolve("managed-profile-${UUID.randomUUID()}")
+            try {
+                ManagedProfileFiles.stage(live, staging)
+                if (!verifier.prepare(staging.path, snapshot.ageSecretKey, true)) return@process false
+                val digest = ManagedProfileFiles.digest(staging) ?: return@process false
+                profileLock.withLock {
+                    if (ImportedDao().queryByUUID(uuid) != snapshot || PendingDao().exists(uuid) ||
+                        ManagedProfileFiles.digest(live) != prior || !verifier.isCurrent()
+                    ) return@withLock false
+
+                    ManagedProfileFiles.install(staging, live)
+                    verified[uuid] = Verified(digest, source, snapshot.ageSecretKey)
+                    if (ServiceStore(context).activeProfile == uuid) context.sendProfileChanged(uuid)
+                    true
+                }
+            } finally {
+                staging.deleteRecursively()
+            }
+        }
+    }
 
     suspend fun apply(context: Context, uuid: UUID, callback: IFetchObserver? = null) {
         withContext(NonCancellable) {
@@ -202,6 +252,15 @@ object ProfileProcessor {
                 }
             }
         }
+    }
+
+    suspend fun selectIfCurrent(context: Context, expected: UUID?, next: UUID): Boolean = profileLock.withLock {
+        val store = ServiceStore(context)
+        val current = store.activeProfile?.takeIf { ImportedDao().exists(it) }
+        if (current != expected || !ImportedDao().exists(next)) return@withLock false
+        store.activeProfile = next
+        context.sendProfileChanged(next)
+        true
     }
 
     private fun Pending.enforceFieldValid() {

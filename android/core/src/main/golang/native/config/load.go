@@ -29,7 +29,7 @@ func logDns(cfg *config.RawConfig) {
 	}
 }
 
-func UnmarshalAndPatch(profilePath string) (*config.RawConfig, error) {
+func unmarshalAndPatch(profilePath string, withOverrides bool) (*config.RawConfig, error) {
 	configPath := P.Join(profilePath, "config.yaml")
 
 	configData, err := os.ReadFile(configPath)
@@ -42,7 +42,7 @@ func UnmarshalAndPatch(profilePath string) (*config.RawConfig, error) {
 		return nil, err
 	}
 
-	if err := process(rawConfig, profilePath); err != nil {
+	if err := process(rawConfig, profilePath, withOverrides); err != nil {
 		return nil, err
 	}
 
@@ -59,7 +59,7 @@ func Parse(rawConfig *config.RawConfig) (*config.Config, error) {
 }
 
 func Load(path string) error {
-	rawCfg, err := UnmarshalAndPatch(path)
+	rawCfg, err := unmarshalAndPatch(path, true)
 	if err != nil {
 		log.Errorln("Load %s: %s", path, err.Error())
 

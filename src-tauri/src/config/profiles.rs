@@ -1,5 +1,5 @@
 use super::{
-    PrfOption,
+    PrfOption, RemoteProfileUsage,
     prfitem::{PrfItem, PrfSelected, normalize_profile_home_url},
 };
 use crate::core::notify::{Refresh, announce};
@@ -262,7 +262,7 @@ impl IProfiles {
         bail!("failed to find the profile item \"uid:{uid}\"")
     }
 
-    fn validate_profile_file(file: &str) -> Result<()> {
+    pub(super) fn validate_profile_file(file: &str) -> Result<()> {
         let mut components = Path::new(file).components();
         if file.is_empty()
             || file.contains('/')
@@ -279,33 +279,54 @@ impl IProfiles {
     }
 
     /// Updates fields returned by a remote profile refresh.
-    pub(crate) async fn update_item(&mut self, uid: &str, item: &mut PrfItem) -> Result<()> {
-        if self.items.is_none() {
-            self.items = Some(vec![]);
-        }
+    pub(crate) async fn update_item(&mut self, uid: &str, item: &mut PrfItem, usage: RemoteProfileUsage) -> Result<()> {
+        let previous = self.get_item(uid)?;
+        anyhow::ensure!(previous.url == item.url, "Subscription source changed while refreshing");
+        anyhow::ensure!(
+            usage != RemoteProfileUsage::Personal || previous.managed_subscription_id.is_none(),
+            "Subscription ownership changed while refreshing"
+        );
+        let managed_file = if usage == RemoteProfileUsage::ManagedRefresh {
+            let file = previous.file.clone().unwrap_or_else(|| format!("{uid}.yaml").into());
+            anyhow::ensure!(
+                !self.items.iter().flatten().any(|other| {
+                    other.uid.as_deref() != Some(uid)
+                        && other.file.as_ref().is_some_and(|other_file| {
+                            other_file == &file
+                                || (cfg!(any(windows, target_os = "macos")) && other_file.eq_ignore_ascii_case(&file))
+                        })
+                }),
+                "Managed subscription file belongs to more than one card"
+            );
+            Some(file)
+        } else {
+            None
+        };
 
-        let _ = self.get_item(uid)?;
-
+        let mut replacement = None;
         if let Some(items) = self.items.as_mut() {
             for each in items.iter_mut() {
                 if each.uid.as_deref() == Some(uid) {
-                    anyhow::ensure!(each.url == item.url, "Subscription source changed while refreshing");
                     each.extra = item.extra;
                     each.updated = item.updated;
                     each.home = item.home.to_owned();
                     each.option = PrfOption::merge(each.option.as_ref(), item.option.as_ref());
                     if let Some(file_data) = item.file_data.take() {
-                        let file = each.file.take();
-                        let file =
-                            file.unwrap_or_else(|| item.file.take().unwrap_or_else(|| format!("{}.yaml", uid).into()));
-
-                        each.file = Some(file.clone());
-
-                        let path = dirs::app_profiles_dir()?.join(file.as_str());
-
-                        fs::write(&path, file_data.as_bytes())
-                            .await
-                            .with_context(|| format!("failed to write to file \"{file}\""))?;
+                        if let Some(file) = managed_file {
+                            replacement = Some(super::managed_profile::replace(&file, file_data).await?);
+                            each.file = Some(file);
+                        } else {
+                            let file = each
+                                .file
+                                .take()
+                                .or_else(|| item.file.take())
+                                .unwrap_or_else(|| format!("{uid}.yaml").into());
+                            let path = dirs::app_profiles_dir()?.join(file.as_str());
+                            fs::write(&path, file_data.as_bytes())
+                                .await
+                                .with_context(|| format!("failed to write to file \"{file}\""))?;
+                            each.file = Some(file);
+                        }
                     }
 
                     break;
@@ -313,7 +334,14 @@ impl IProfiles {
             }
         }
 
-        self.save_file().await
+        let index = self.save_file().await;
+        if let Some(replacement) = replacement {
+            replacement.finish(index)?;
+            super::managed_profile::source_committed(self.current.as_ref(), uid);
+            Ok(())
+        } else {
+            index
+        }
     }
 
     /// Raise intervals below `min_minutes`. `None`/`0` mean "never auto-update", left alone.
@@ -464,11 +492,20 @@ pub(crate) async fn profiles_save_file_safe() -> Result<()> {
         .await
 }
 
-pub(crate) async fn profiles_update_item_safe(index: &str, item: &mut PrfItem) -> Result<()> {
+pub(crate) async fn profiles_update_item_safe(
+    index: &str,
+    item: &mut PrfItem,
+    usage: RemoteProfileUsage,
+) -> Result<()> {
+    let _write_guard = if usage == RemoteProfileUsage::ManagedRefresh {
+        Some(PROFILE_WRITE_LOCK.lock().await)
+    } else {
+        None
+    };
     Config::profiles()
         .await
         .with_data_modify(|mut profiles| async move {
-            profiles.update_item(index, item).await?;
+            profiles.update_item(index, item, usage).await?;
             Ok((profiles, ()))
         })
         .await
@@ -1113,10 +1150,33 @@ mod tests {
             file_data: Some("old nodes".into()),
             ..PrfItem::default()
         };
-        let result = profiles.update_item("house", &mut old_download).await;
+        let result = profiles
+            .update_item("house", &mut old_download, RemoteProfileUsage::Personal)
+            .await;
         assert!(result.is_err_and(|error| error.to_string().contains("source changed")));
         assert_eq!(profiles.get_item("house")?.updated, Some(2));
         assert_eq!(old_download.file_data.as_deref(), Some("old nodes"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_refresh_refuses_a_shared_source_before_writing() -> Result<()> {
+        let mut profiles = IProfiles {
+            current: Some("company".into()),
+            items: Some(vec![
+                deletion_item("company", "remote", "shared.yaml", None),
+                deletion_item("private", "local", "shared.yaml", None),
+            ]),
+        };
+        let mut downloaded = PrfItem {
+            file_data: Some("new nodes".into()),
+            ..PrfItem::default()
+        };
+        let result = profiles
+            .update_item("company", &mut downloaded, RemoteProfileUsage::ManagedRefresh)
+            .await;
+        assert!(result.is_err_and(|error| error.to_string().contains("more than one card")));
+        assert_eq!(downloaded.file_data.as_deref(), Some("new nodes"));
         Ok(())
     }
 

@@ -266,6 +266,18 @@ where
 #[tauri::command]
 #[tracing::instrument(skip_all, level = "info", fields(target = ?profiles.current))]
 pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<ValidationOutcome> {
+    apply_profile_selection(profiles, SelectionOrigin::Employee).await
+}
+
+pub(crate) enum SelectionOrigin<'a> {
+    Employee,
+    Provisioned(Option<&'a Option<String>>),
+}
+
+pub(crate) async fn apply_profile_selection(
+    profiles: IProfiles,
+    origin: SelectionOrigin<'_>,
+) -> CmdResult<ValidationOutcome> {
     if CURRENT_SWITCHING_PROFILE
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
@@ -273,8 +285,20 @@ pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<ValidationO
         return Ok(ValidationOutcome::Busy);
     }
     defer! { CURRENT_SWITCHING_PROFILE.store(false, Ordering::Release); }
+    if matches!(origin, SelectionOrigin::Employee)
+        && let Some(uid) = &profiles.current
+    {
+        feat::enterprise::repair_managed_selection(uid)
+            .await
+            .with_error_code("PROFILE_SWITCH_FAILED")?;
+    }
     let profile_write_guard = PROFILE_WRITE_LOCK.lock().await;
     let state = Config::profiles().await;
+    if let SelectionOrigin::Provisioned(Some(expected)) = origin
+        && &state.data_arc().current != expected
+    {
+        return Ok(ValidationOutcome::Busy);
+    }
     let result = commit_profile_selection(&state, profiles, |candidate, original| async move {
         run_profile_config_update_transition(|| async {
             CoreManager::global()
@@ -292,6 +316,7 @@ pub async fn patch_profiles_config(profiles: IProfiles) -> CmdResult<ValidationO
             return Ok(outcome);
         }
     };
+    crate::config::managed_profile::clear_pending_activation();
     profiles::activate_selected_nodes();
     drop(config_update_guard);
     logging_error!(Type::Config, feat::enterprise::record_managed_profile_selection().await);

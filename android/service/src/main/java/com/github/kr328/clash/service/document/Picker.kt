@@ -3,6 +3,7 @@ package com.github.kr328.clash.service.document
 import android.content.Context
 import android.provider.DocumentsContract
 import com.github.kr328.clash.service.R
+import com.github.kr328.clash.service.ProfileProcessor
 import com.github.kr328.clash.service.data.ImportedDao
 import com.github.kr328.clash.service.data.Pending
 import com.github.kr328.clash.service.data.PendingDao
@@ -49,7 +50,7 @@ class Picker(private val context: Context) {
         }
 
         if (writable) {
-            cloneToPending(path.uuid)
+            ProfileProcessor.editProfile { cloneToPending(path.uuid) }
         }
 
         val imported = ImportedDao().queryByUUID(path.uuid)

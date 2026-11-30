@@ -18,4 +18,6 @@ interface IProfileManager {
     suspend fun queryAll(): List<Profile>
     suspend fun queryActive(): Profile?
     suspend fun setActive(profile: Profile)
+    suspend fun repairManaged(uuid: UUID, source: String, verifier: IManagedProfileVerifier): Boolean
+    suspend fun selectIfCurrent(expected: UUID?, next: UUID): Boolean
 }

@@ -2,7 +2,10 @@ use crate::core::notify::NoticeStatus;
 use crate::core::notify::{Refresh, announce};
 use crate::{
     cmd,
-    config::{Config, PrfItem, PrfOption, profiles::profiles_update_item_safe},
+    config::{
+        Config, PrfItem, PrfOption, managed_profile,
+        profiles::{PROFILE_WRITE_LOCK, profiles_update_item_safe},
+    },
     core::{CoreManager, handle, tray, validate::ValidationOutcome},
     utils::help::{mask_err, mask_url},
 };
@@ -113,11 +116,9 @@ async fn perform_profile_update(
     let merged_opt = PrfOption::merge(opt, option);
     let profiles = Config::profiles().await;
     let profiles_arc = profiles.latest_arc();
-    let profile_name = profiles_arc
-        .get_item(uid)
-        .ok()
-        .and_then(|item| item.name.clone())
-        .unwrap_or_else(|| String::from("UnKnown Profile"));
+    let profile = profiles_arc.get_item(uid)?;
+    let usage = super::enterprise::managed_download_usage(profile).await;
+    let profile_name = profile.name.clone().unwrap_or_else(|| String::from("UnKnown Profile"));
 
     #[derive(Clone, Copy)]
     enum Strategy {
@@ -157,7 +158,7 @@ async fn perform_profile_update(
                 }
                 tracing::Span::current().record("strategy", name);
                 let started = std::time::Instant::now();
-                let result = PrfItem::from_url(url, None, None, options.as_ref()).await;
+                let result = PrfItem::from_url_as(url, None, None, options.as_ref(), usage).await;
                 let elapsed_field = match strategy {
                     Strategy::Configured => "configured_elapsed",
                     Strategy::Clash => "clash_elapsed",
@@ -180,7 +181,7 @@ async fn perform_profile_update(
     let last_err = match result {
         Ok((strategy, mut item)) => {
             // A persistence error must not replay a successful download with another transport.
-            profiles_update_item_safe(uid, &mut item).await?;
+            profiles_update_item_safe(uid, &mut item, usage).await?;
             if !matches!(strategy, Strategy::Configured) {
                 handle::Handle::notice(NoticeStatus::UpdateWithClashProxy, profile_name.as_str());
             }
@@ -210,14 +211,18 @@ pub async fn update_profile(uid: &String, option: Option<&PrfOption>, is_mannual
         }
         None => false,
     };
+    // Keep the source commit and the acknowledgement ordered, including when the employee switches cards.
+    let profile_write = PROFILE_WRITE_LOCK.lock().await;
     let profiles = Config::profiles().await;
-    let is_current = profiles.latest_arc().current.as_ref() == Some(uid);
+    let is_current = profiles.data_arc().current.as_ref() == Some(uid);
     let should_refresh = is_current || (!profile_persisted && is_mannual_trigger);
 
     if should_refresh {
         logging!(debug, Type::Config, "[订阅更新] 更新内核配置");
         match CoreManager::global().update_config_with_force(is_mannual_trigger).await {
             Ok(outcome) if outcome.is_valid() => {
+                managed_profile::clear_pending_activation();
+                drop(profile_write);
                 logging_error!(Type::Config, Config::sync_dns_override().await);
                 announce(Refresh::Clash);
             }

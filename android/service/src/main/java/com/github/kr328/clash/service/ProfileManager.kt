@@ -7,6 +7,7 @@ import com.github.kr328.clash.service.data.Pending
 import com.github.kr328.clash.service.data.PendingDao
 import com.github.kr328.clash.service.model.Profile
 import com.github.kr328.clash.service.remote.IFetchObserver
+import com.github.kr328.clash.service.remote.IManagedProfileVerifier
 import com.github.kr328.clash.service.remote.IProfileManager
 import com.github.kr328.clash.service.store.ServiceStore
 import com.github.kr328.clash.service.util.directoryLastModified
@@ -88,14 +89,14 @@ class ProfileManager(private val context: Context) : IProfileManager,
         return newUUID
     }
 
-    override suspend fun patch(uuid: UUID, name: String, source: String, interval: Long, ageSecretKey: String?) {
+    override suspend fun patch(uuid: UUID, name: String, source: String, interval: Long, ageSecretKey: String?) = ProfileProcessor.editProfile {
         val pending = PendingDao().queryByUUID(uuid)
 
         if (pending == null) {
             val imported = ImportedDao().queryByUUID(uuid)
                 ?: throw FileNotFoundException("profile $uuid not found")
 
-            cloneImportedFiles(uuid)
+            cloneImportedFiles(uuid, allowMissing = imported.type == Profile.Type.Url)
 
             PendingDao().insert(
                 Pending(
@@ -125,11 +126,15 @@ class ProfileManager(private val context: Context) : IProfileManager,
 
             PendingDao().update(newPending)
         }
+        Unit
     }
 
     override suspend fun update(uuid: UUID) {
         scheduleUpdate(uuid, true)
     }
+
+    override suspend fun repairManaged(uuid: UUID, source: String, verifier: IManagedProfileVerifier): Boolean =
+        ProfileProcessor.repairManaged(context, uuid, source, verifier)
 
     override suspend fun commit(uuid: UUID, callback: IFetchObserver?) {
         ProfileProcessor.apply(context, uuid, callback)
@@ -182,6 +187,9 @@ class ProfileManager(private val context: Context) : IProfileManager,
         ProfileProcessor.active(context, profile.uuid)
     }
 
+    override suspend fun selectIfCurrent(expected: UUID?, next: UUID): Boolean =
+        ProfileProcessor.selectIfCurrent(context, expected, next)
+
     private suspend fun resolveProfile(uuid: UUID): Profile? {
         val imported = ImportedDao().queryByUUID(uuid)
         val pending = PendingDao().queryByUUID(uuid)
@@ -220,12 +228,16 @@ class ProfileManager(private val context: Context) : IProfileManager,
             ?: -1
     }
 
-    private fun cloneImportedFiles(source: UUID, target: UUID = source) {
+    private fun cloneImportedFiles(source: UUID, target: UUID = source, allowMissing: Boolean = false) {
         val s = context.importedDir.resolve(source.toString())
         val t = context.pendingDir.resolve(target.toString())
 
-        if (!s.exists())
-            throw FileNotFoundException("profile $source not found")
+        if (!s.exists()) {
+            if (!allowMissing) throw FileNotFoundException("profile $source not found")
+            // A URL edit (including an admin's source rotation) refetches into pending.
+            check(t.deleteRecursively() && t.mkdirs()) { "Could not stage profile $source" }
+            return
+        }
 
         t.deleteRecursively()
 

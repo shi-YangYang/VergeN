@@ -4,6 +4,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.annotation.Keep
 import com.github.kr328.clash.common.Global
+import com.github.kr328.clash.common.compat.currentProcessName
 import com.github.kr328.clash.common.log.Log
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
@@ -36,6 +37,7 @@ object Bridge {
     )
 
     external fun nativeLoad(completable: CompletableDeferred<Unit>, path: String)
+    private external fun nativePrepareManaged(path: String, url: String, ageSecretKey: String): Boolean
     external fun nativeQueryProviders(): String
     external fun nativeUpdateProvider(
         completable: CompletableDeferred<Unit>,
@@ -57,7 +59,16 @@ object Bridge {
     external fun nativeToPublicKeys(secretKeys: String): String?
     external fun nativeVerityPublicKeys(publicKeys: String): Boolean
 
-    private external fun nativeInit(home: String, versionName: String, sdkVersion: Int)
+    private external fun nativeInit(home: String, versionName: String, sdkVersion: Int, tunnel: Boolean)
+
+    private val verifierHome: File?
+
+    @Synchronized
+    fun prepareManaged(path: String, url: String, ageSecretKey: String): Boolean {
+        val home = checkNotNull(verifierHome) { "Managed verification must run outside the VPN process" }
+        syncVerifierAssets(Global.application.filesDir.resolve("clash"), home)
+        return nativePrepareManaged(path, url, ageSecretKey)
+    }
 
     init {
         System.loadLibrary("bridge")
@@ -67,12 +78,15 @@ object Bridge {
         ParcelFileDescriptor.open(File(ctx.packageCodePath), ParcelFileDescriptor.MODE_READ_ONLY)
             .detachFd()
 
-        val home = ctx.filesDir.resolve("clash").apply { mkdirs() }.absolutePath
+        val tunnel = ctx.currentProcessName == "${ctx.packageName}:background"
+        verifierHome = if (tunnel) null else ctx.cacheDir.resolve("managed-mihomo")
+        val home = verifierHome ?: ctx.filesDir.resolve("clash")
+        check(home.isDirectory || home.mkdirs()) { "Could not open core home" }
         val versionName = ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: "unknown"
         val sdkVersion = Build.VERSION.SDK_INT
 
         Log.d("Home = $home")
 
-        nativeInit(home, versionName, sdkVersion)
+        nativeInit(home.absolutePath, versionName, sdkVersion, tunnel)
     }
 }
