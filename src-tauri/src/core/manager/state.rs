@@ -130,10 +130,6 @@ where
     .context("Mihomo API did not become ready")
 }
 
-fn should_clear_terminated_sidecar(running_mode: &RunningMode, current_pid: Option<u32>, terminated_pid: u32) -> bool {
-    matches!(running_mode, RunningMode::Sidecar) && current_pid == Some(terminated_pid)
-}
-
 #[cfg(target_os = "windows")]
 use {
     std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
@@ -273,8 +269,7 @@ impl CoreManager {
                             String::from("Process terminated")
                         };
                         Logger::global().writer_sidecar_log(Level::Info, &message);
-                        CLASH_LOGGER.clear_logs();
-                        manager.clear_terminated_sidecar(pid).await;
+                        manager.clear_terminated_sidecar(pid, core_readiness_generation).await;
                         break;
                     }
                     _ => {}
@@ -394,19 +389,47 @@ impl CoreManager {
         Ok(())
     }
 
-    async fn clear_terminated_sidecar(&self, terminated_pid: u32) {
+    async fn clear_terminated_sidecar(&self, pid: u32, generation: u64) {
         let _life = self.lifecycle_lock.lock().await;
-        if !should_clear_terminated_sidecar(&self.get_running_mode(), self.get_running_sidecar_pid(), terminated_pid) {
-            return;
+        // Another start/stop may have won the lock after this child's exit notification.
+        if let Some(result) = self
+            .finish_sidecar_exit(self.get_running_sidecar_pid(), pid, generation, proxy_control::clear)
+            .await
+        {
+            if let Err(error) = result {
+                logging!(
+                    warn,
+                    Type::Core,
+                    "could not restore the system proxy after Sidecar exit: {error:#}"
+                );
+            }
+            #[cfg(target_os = "macos")]
+            crate::utils::resolve::dns::sync_public_dns().await;
         }
+    }
 
+    async fn finish_sidecar_exit(
+        &self,
+        current_pid: Option<u32>,
+        terminated_pid: u32,
+        generation: u64,
+        clear_proxy: impl AsyncFnOnce() -> Result<()>,
+    ) -> Option<Result<()>> {
+        if current_pid != Some(terminated_pid)
+            || *self.get_running_mode() != RunningMode::Sidecar
+            || self.core_readiness_state.load(std::sync::atomic::Ordering::Acquire)
+                != super::inactive_core_readiness_state(generation)
+        {
+            return None;
+        }
         let _ = self.take_child_sidecar();
         #[cfg(target_os = "windows")]
         self.set_job_handle(None);
-        proxy_control::stop_guard().await;
+        CLASH_LOGGER.clear_logs();
         self.core_stopped();
-        #[cfg(target_os = "macos")]
-        crate::utils::resolve::dns::sync_public_dns().await;
+        // clear() drains/invalidates the guard and releases the write-ahead receipt. It does
+        // not change the user's enable preference; no lifecycle restart can interleave here.
+        Some(clear_proxy().await)
     }
 }
 
@@ -513,7 +536,7 @@ mod core_cache_tests {
 
 #[cfg(test)]
 mod readiness_tests {
-    use super::{claim_core_readiness_generation, poll_sidecar_readiness, should_clear_terminated_sidecar};
+    use super::{claim_core_readiness_generation, poll_sidecar_readiness};
     use crate::core::manager::{CoreManager, RunningMode};
     use std::{
         sync::{
@@ -568,12 +591,55 @@ mod readiness_tests {
         Ok(())
     }
 
-    #[test]
-    fn only_the_current_sidecar_termination_clears_local_state() {
-        assert!(should_clear_terminated_sidecar(&RunningMode::Sidecar, Some(42), 42));
-        assert!(!should_clear_terminated_sidecar(&RunningMode::Sidecar, Some(43), 42));
-        assert!(!should_clear_terminated_sidecar(&RunningMode::Service, Some(42), 42));
-        assert!(!should_clear_terminated_sidecar(&RunningMode::NotRunning, None, 42));
+    #[tokio::test]
+    async fn only_the_confirmed_current_sidecar_exit_releases_the_proxy() -> anyhow::Result<()> {
+        use std::cell::Cell;
+        let manager = CoreManager::isolated();
+        manager.core_started(RunningMode::Sidecar);
+        let previous = manager.mark_core_ready();
+        assert!(manager.invalidate_core_readiness_if(previous));
+        let replacement = manager.mark_core_ready();
+        let clears = Cell::new(0);
+        let clear = async || {
+            assert_eq!(*manager.get_running_mode(), RunningMode::NotRunning);
+            clears.set(clears.get() + 1);
+            Ok(())
+        };
+        // Includes PID reuse: an obsolete exit must not release a newer core's proxy.
+        assert!(
+            manager
+                .finish_sidecar_exit(Some(42), 42, previous, &clear)
+                .await
+                .is_none()
+        );
+        assert!(manager.invalidate_core_readiness_if(replacement));
+        assert!(
+            manager
+                .finish_sidecar_exit(Some(43), 42, replacement, &clear)
+                .await
+                .is_none()
+        );
+        manager.core_started(RunningMode::Service);
+        assert!(
+            manager
+                .finish_sidecar_exit(Some(42), 42, replacement, &clear)
+                .await
+                .is_none()
+        );
+        assert_eq!(clears.get(), 0);
+        manager.core_started(RunningMode::Sidecar);
+        manager
+            .finish_sidecar_exit(Some(42), 42, replacement, &clear)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("missing exit cleanup"))??;
+        assert!(
+            manager
+                .finish_sidecar_exit(Some(42), 42, replacement, &clear)
+                .await
+                .is_none()
+        );
+        assert_eq!(clears.get(), 1);
+        Ok(())
     }
 
     #[test]

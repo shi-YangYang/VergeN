@@ -3,7 +3,6 @@ package tun
 import (
 	"encoding/json"
 	"io"
-	"net"
 	"net/netip"
 	"strings"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/log"
 	"github.com/metacubex/mihomo/tunnel"
+	"golang.org/x/sys/unix"
 )
 
 func Start(fd int, stack, gateway, portal, dns string) (io.Closer, error) {
@@ -31,7 +31,7 @@ func Start(fd int, stack, gateway, portal, dns string) (io.Closer, error) {
 		}
 		prefix, err := netip.ParsePrefix(gatewayStr)
 		if err != nil {
-			log.Errorln("TUN:", err)
+			log.Errorln("TUN: invalid gateway: %v", err)
 			return nil, err
 		}
 
@@ -48,9 +48,24 @@ func Start(fd int, stack, gateway, portal, dns string) (io.Closer, error) {
 		if len(dnsStr) == 0 {
 			continue
 		}
-		dnsHijack = append(dnsHijack, net.JoinHostPort(dnsStr, "53"))
+		if dnsStr == "any" {
+			dnsStr = "0.0.0.0"
+		}
+		ip, err := netip.ParseAddr(dnsStr)
+		if err != nil {
+			log.Errorln("TUN: invalid DNS address: %v", err)
+			return nil, err
+		}
+		dnsHijack = append(dnsHijack, netip.AddrPortFrom(ip, 53).String())
 	}
 
+	// VpnService owns fd until Start returns. With these validated CMFA options
+	// sing-tun adopts the duplicate and closes it even if its stack fails to start.
+	ownedFd, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		log.Errorln("TUN: could not duplicate the VPN descriptor: %v", err)
+		return nil, err
+	}
 	options := LC.Tun{
 		Enable:              true,
 		Device:              sing_tun.InterfaceName,
@@ -61,7 +76,7 @@ func Start(fd int, stack, gateway, portal, dns string) (io.Closer, error) {
 		Inet4Address:        prefix4,
 		Inet6Address:        prefix6,
 		MTU:                 9000, // private const val TUN_MTU = 9000 in TunService.kt
-		FileDescriptor:      fd,
+		FileDescriptor:      ownedFd,
 	}
 
 	tunOptions, _ := json.Marshal(options)
@@ -69,7 +84,7 @@ func Start(fd int, stack, gateway, portal, dns string) (io.Closer, error) {
 
 	listener, err := sing_tun.New(options, tunnel.Tunnel)
 	if err != nil {
-		log.Errorln("TUN:", err)
+		log.Errorln("TUN: could not start the tunnel: %v", err)
 		return nil, err
 	}
 

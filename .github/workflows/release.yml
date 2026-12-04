@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 
-# Concurrent deployments would overwrite the same staged binary and systemd unit.
+# Serialize changes to the installed binary and systemd unit.
 concurrency:
   group: deploy-ops-server-${{ github.ref }}
   cancel-in-progress: false
@@ -17,13 +17,24 @@ jobs:
     name: Server linux-amd64
     runs-on: ubuntu-latest
     steps:
-      - name: Require the main branch for deployment
+      - name: Check deployment configuration
         shell: bash
+        env:
+          HAS_DEPLOY_HOST: ${{ secrets.DEPLOY_HOST != '' }}
+          HAS_DEPLOY_USER: ${{ secrets.DEPLOY_USER != '' }}
+          HAS_DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY != '' }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::Run the server deployment from main."
             exit 1
           fi
+          for key in DEPLOY_HOST DEPLOY_USER DEPLOY_SSH_KEY; do
+            flag="HAS_$key"
+            if [[ "${!flag}" != true ]]; then
+              echo "::error::Missing required deployment configuration: $key"
+              exit 1
+            fi
+          done
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -65,19 +76,10 @@ jobs:
     needs: server
     runs-on: ubuntu-latest
     steps:
-      - name: Skip when deployment is not configured
-        shell: bash
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-        run: |
-          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
-            echo "::notice::DEPLOY_HOST/DEPLOY_USER/DEPLOY_SSH_KEY not set; skipping server deploy."
-            echo "SKIP_DEPLOY=1" >> "$GITHUB_ENV"
-          fi
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Prepare ssh config
-        if: env.SKIP_DEPLOY != '1'
         shell: bash
         env:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -85,14 +87,20 @@ jobs:
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
         run: |
+          port="${DEPLOY_SSH_PORT:-22}"
+          if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            echo "::error::Invalid deployment SSH port"
+            exit 1
+          fi
+          umask 077
           mkdir -p ~/.ssh
-          echo "$DEPLOY_SSH_KEY" > ~/.ssh/vergen_deploy_key
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/vergen_deploy_key
           chmod 600 ~/.ssh/vergen_deploy_key
           {
             echo "Host vergen-target"
             echo "  HostName $DEPLOY_HOST"
             echo "  User $DEPLOY_USER"
-            echo "  Port ${DEPLOY_SSH_PORT:-22}"
+            echo "  Port $port"
             echo "  IdentityFile ~/.ssh/vergen_deploy_key"
             echo "  IdentitiesOnly yes"
             echo "  StrictHostKeyChecking accept-new"
@@ -103,110 +111,58 @@ jobs:
           } > ~/.ssh/config
           chmod 600 ~/.ssh/config
       - name: Check deployment connection
-        if: env.SKIP_DEPLOY != '1'
         timeout-minutes: 1
         shell: bash
         run: |
           timeout --kill-after=5s 45s ssh -n -v -T vergen-target \
             'printf "%s\n" vergen-deploy-ssh-ok' | grep -Fx vergen-deploy-ssh-ok
       - name: Download the server binary
-        if: env.SKIP_DEPLOY != '1'
         uses: actions/download-artifact@v4
         with:
           name: server-linux-amd64
           path: server-artifacts/
-      - name: Prepare the server binary
-        if: env.SKIP_DEPLOY != '1'
+      - name: Prepare a private upload directory
+        id: staging
         shell: bash
         run: |
-          mv server-artifacts/vergen-server-linux-amd64 vergen-server
-          chmod +x vergen-server
-      - name: Render the systemd unit
-        if: env.SKIP_DEPLOY != '1'
-        shell: bash
-        env:
-          DEPLOY_SERVICE_PORT: ${{ secrets.DEPLOY_PORT }}
-        run: |
-          port="${DEPLOY_SERVICE_PORT:-8080}"
-          # Loopback bind only: caddy on the host terminates TLS for the
-          # public 443 and proxies into 127.0.0.1:$port.
-          cat > /tmp/vergen-server.service <<UNIT
-          [Unit]
-          Description=VergeN ops server
-          After=network.target caddy.service
-
-          [Service]
-          User=vergen
-          ExecStart=/usr/local/bin/vergen-server --db /var/lib/vergen/vergen.db --addr 127.0.0.1:$port --downloads /var/lib/vergen/downloads
-          Restart=always
-          RestartSec=3
-          NoNewPrivileges=true
-          ProtectSystem=full
-          ProtectHome=true
-          PrivateTmp=true
-
-          [Install]
-          WantedBy=multi-user.target
-          UNIT
+          stage=$(ssh -T vergen-target 'umask 077; mktemp -d /tmp/vergen-deploy.XXXXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/vergen-deploy\.[a-zA-Z0-9]{12}$ ]] || exit 1
+          echo "dir=$stage" >> "$GITHUB_OUTPUT"
       - name: Upload server files
-        if: env.SKIP_DEPLOY != '1'
         timeout-minutes: 20
         shell: bash
+        env:
+          STAGE: ${{ steps.staging.outputs.dir }}
         run: |
-          set -x
-          ls -lh vergen-server /tmp/vergen-server.service
-          local_hash=$(sha256sum vergen-server | cut -d ' ' -f 1)
-          remote_hash=$(ssh -T vergen-target 'if [ -f /usr/local/bin/vergen-server ]; then sha256sum /usr/local/bin/vergen-server; fi' | cut -d ' ' -f 1)
-          if [ "$local_hash" = "$remote_hash" ]; then
-            echo "Server binary unchanged; skipping upload"
-            echo "SERVER_BINARY_CHANGED=false" >> "$GITHUB_ENV"
+          mv server-artifacts/vergen-server-linux-amd64 vergen-server
+          digest=$(sha256sum vergen-server | cut -d ' ' -f1)
+          remote_digest=$(ssh -T vergen-target 'if [ -f /usr/local/bin/vergen-server ]; then sha256sum /usr/local/bin/vergen-server; fi' | cut -d ' ' -f1)
+          if [[ "$digest" != "$remote_digest" ]]; then
+            # scp only displays transfer progress on a terminal.
+            script -q -e -c "scp -C vergen-server 'vergen-target:$STAGE/vergen-server'" /dev/null </dev/null
           else
-            # scp hides its progress meter without a local terminal in Actions.
-            script -q -e -c 'scp -v -C vergen-server vergen-target:/tmp/vergen-server.new' /dev/null </dev/null
-            echo "SERVER_BINARY_CHANGED=true" >> "$GITHUB_ENV"
+            echo "Server binary unchanged; skipping upload"
           fi
-          script -q -e -c 'scp -v /tmp/vergen-server.service vergen-target:/tmp/vergen-server.service' /dev/null </dev/null
-      - name: Restart ops server
-        if: env.SKIP_DEPLOY != '1'
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          ssh -T vergen-target "bash -se -- '$SERVER_BINARY_CHANGED'" <<'REMOTE'
-          set -x
-          id vergen >/dev/null 2>&1 || sudo -n useradd -r -s /usr/sbin/nologin vergen
-          if [ "$1" = true ]; then
-            sudo -n mv /tmp/vergen-server.new /usr/local/bin/vergen-server
-            sudo -n chmod 755 /usr/local/bin/vergen-server
-          fi
-          sudo -n mkdir -p /var/lib/vergen/downloads
-          sudo -n chown vergen:vergen /var/lib/vergen /var/lib/vergen/downloads
-          sudo -n chmod 755 /var/lib/vergen/downloads
-          for file in /var/lib/vergen/vergen.db{,-wal,-shm}; do
-            if [ -e "$file" ]; then
-              sudo -n chown vergen:vergen "$file"
-            fi
-          done
-          sudo -n mv /tmp/vergen-server.service /etc/systemd/system/vergen-server.service
-          sudo -n systemctl daemon-reload
-          sudo -n systemctl enable vergen-server
-          sudo -n systemctl restart vergen-server
-          REMOTE
-      - name: Health check
-        if: env.SKIP_DEPLOY != '1'
-        timeout-minutes: 5
+          echo "SERVER_SHA256=$digest" >> "$GITHUB_ENV"
+      - name: Activate and verify the ops server
+        timeout-minutes: 12
         shell: bash
         env:
+          STAGE: ${{ steps.staging.outputs.dir }}
           DEPLOY_SERVICE_PORT: ${{ secrets.DEPLOY_PORT }}
         run: |
           port="${DEPLOY_SERVICE_PORT:-8080}"
-          ssh -T vergen-target "bash -se -- '$port'" <<'REMOTE'
-          for _ in $(seq 1 30); do
-            if curl -fsS --max-time 5 "http://127.0.0.1:$1/healthz" | grep -q ok; then
-              echo "deploy health check ok"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "::error::health check failed after deploy"
-          exit 1
-          REMOTE
+          if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            echo "::error::Invalid deployment service port"
+            exit 1
+          fi
+          ssh -T vergen-target "bash -s -- '$STAGE' '$SERVER_SHA256' '$port'" < scripts/release/deploy-ops-server.sh
+      - name: Clean up uploaded files
+        if: always() && steps.staging.outputs.dir != ''
+        timeout-minutes: 1
+        shell: bash
+        env:
+          STAGE: ${{ steps.staging.outputs.dir }}
+        run: |
+          [[ "$STAGE" =~ ^/tmp/vergen-deploy\.[a-zA-Z0-9]{12}$ ]] || exit 1
+          ssh -T vergen-target "rm -rf -- '$STAGE'"
