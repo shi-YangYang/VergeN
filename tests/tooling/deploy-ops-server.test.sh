@@ -22,10 +22,11 @@ sudo() {
   shift
   local cmd=$1 a
   shift
+  # In an EXIT trap, bare return can reuse the failed deployment's status.
   case $cmd in
-    systemctl) fake_systemctl "$@"; return ;;
-    ss) fake_ss "$@"; return ;;
-    sha256sum) [[ $1 == "$case_dir/"* ]] || return 90; hash_file "$1"; return ;;
+    systemctl) fake_systemctl "$@"; return $? ;;
+    ss) fake_ss "$@"; return $? ;;
+    sha256sum) [[ $1 == "$case_dir/"* ]] || return 90; hash_file "$1"; return $? ;;
     mktemp|rm|mv|cp|chmod|tee|install|test|chown|stat) ;;
     *) printf 'unexpected sudo command: %s\n' "$cmd" >&2; return 90 ;;
   esac
@@ -67,6 +68,7 @@ fake_systemctl() {
     show) case $2 in
       LoadState) if [[ -e $fixture_unit ]]; then printf 'loaded\n'; else printf 'not-found\n'; return 4; fi ;;
       ActiveState) cat "$case_dir/active" ;;
+      SubState) cat "$case_dir/substate" ;;
       MainPID) cat "$case_dir/pid" ;;
       ExecStart) sed -n 's/^ExecStart=/argv[]= /p' "$fixture_unit" ;;
       *) return 90 ;;
@@ -75,7 +77,12 @@ fake_systemctl() {
     is-active) [[ $(cat "$case_dir/active") == active ]] ;;
     reset-failed) [[ $# == 1 && $1 == vergen-server.service ]] || return 90; rm -f "$case_dir/start-limit" ;;
     restart)
-      if [[ $scenario == restart-failure && $(cat "$fixture_bin") == NEW_BINARY ]]; then echo failed >"$case_dir/active"; return 1; fi
+      if [[ $scenario == disconnected-hup && $(cat "$fixture_bin") == NEW_BINARY ]]; then
+        /bin/sh -c 'kill -HUP "$PPID"'; return 1
+      fi
+      if [[ $scenario == loop-both-fail || ( $scenario == restart-failure || $scenario == disconnected-restart ) && $(cat "$fixture_bin") == NEW_BINARY ]]; then
+        echo failed >"$case_dir/active"; return 1
+      fi
       if [[ $scenario == start-limit && $(cat "$fixture_bin") == NEW_BINARY ]]; then touch "$case_dir/start-limit"; fi
       if [[ -e $case_dir/start-limit ]]; then echo failed >"$case_dir/active"; return 1; fi
       if [[ $scenario == restored-data && $(cat "$fixture_bin") == NEW_BINARY ]]; then
@@ -103,10 +110,13 @@ curl() {
   if [[ $scenario == changing-pid && $payload == NEW_BINARY ]]; then
     echo $(( $(cat "$case_dir/pid") + 1 )) >"$case_dir/pid"
   fi
+  if [[ $scenario == staging-cleanup && $payload == NEW_BINARY && -d $case_dir/stage ]]; then
+    rm -r -- "$case_dir/stage" # Simulate the runner's always() cleanup while activation is pending.
+  fi
   # A TCP connection and HTTP 200 from another handler are not proof of health.
   case "$scenario:$payload" in
-    *health*:NEW_BINARY|fresh-failure:NEW_BINARY|inactive:NEW_BINARY|rollback-failure:*)
-      printf 'not ok:HTTP200'; return ;;
+    *health*:NEW_BINARY|fresh-failure:NEW_BINARY|inactive:NEW_BINARY|rollback-failure:*|staging-cleanup:*)
+      printf 'not ok:HTTP200'; return 0 ;;
   esac
   grep -Fq "127.0.0.1:$port " "$fixture_unit" || return 7
   printf 'ok:HTTP200'
@@ -136,6 +146,12 @@ setup_case() {
     if [[ $scenario == inactive ]]; then
       echo disabled >"$case_dir/enabled"; echo inactive >"$case_dir/active"
     fi
+    case $scenario in
+      repair-limited) echo failed >"$case_dir/active"; touch "$case_dir/start-limit" ;;
+      repair-loop|loop-both-fail)
+        echo activating >"$case_dir/active"; echo auto-restart >"$case_dir/substate"; touch "$case_dir/start-limit" ;;
+      ordinary-start) echo activating >"$case_dir/active"; echo start-post >"$case_dir/substate" ;;
+    esac
   fi
   if [[ $scenario == unchanged ]]; then
     digest=$(hash_file "$fixture_bin")
@@ -147,16 +163,24 @@ setup_case() {
 }
 
 for scenario in upgrade unchanged fresh-success restart-failure health-failure switch-failure inactive fresh-failure rollback-failure corrupt-upload \
-    start-limit foreign-listener changing-pid missing-ss restored-data linked-database; do
+    start-limit foreign-listener changing-pid missing-ss restored-data linked-database \
+    disconnected-success disconnected-restart disconnected-hup repair-limited repair-loop ordinary-start loop-both-fail staging-cleanup; do
   setup_case "$scenario"
   set +e
-  run_transaction "$stage" "$digest" "$new_port" "$fixture_bin" "$fixture_unit" "$data" "$backups" >"$case_dir/run.log" 2>&1
-  rc=$?
+  if [[ $scenario == disconnected-* ]]; then
+    mkfifo "$case_dir/console"; : <"$case_dir/console" & reader=$!
+    exec 9>"$case_dir/console"; wait "$reader"
+    run_transaction "$stage" "$digest" "$new_port" "$fixture_bin" "$fixture_unit" "$data" "$backups" >&9 2>&1
+    rc=$?; exec 9>&-
+  else
+    run_transaction "$stage" "$digest" "$new_port" "$fixture_bin" "$fixture_unit" "$data" "$backups" >"$case_dir/run.log" 2>&1
+    rc=$?
+  fi
   set -e
   case $scenario in
-    upgrade|unchanged|fresh-success|restored-data)
+    upgrade|unchanged|fresh-success|restored-data|repair-limited|repair-loop|disconnected-success)
       check test "$rc" -eq 0
-      check grep -qx 'Ops server active and healthy.' "$case_dir/run.log"
+      if [[ $scenario != disconnected-success ]]; then check grep -qx 'Ops server active and healthy.' "$case_dir/run.log"; fi
       check grep -qx "$new_port" "$case_dir/probes"
       check test "$(cat "$case_dir/active")" = active
       check test "$(cat "$case_dir/enabled")" = enabled
@@ -173,7 +197,11 @@ for scenario in upgrade unchanged fresh-success restart-failure health-failure s
     *)
       check test "$rc" -ne 0
       check grep -qx OLD_BINARY "$fixture_bin"; check cmp "$case_dir/old.unit" "$fixture_unit"
-      if [[ $scenario == missing-ss || $scenario == linked-database ]]; then
+      if [[ $scenario == ordinary-start ]]; then
+        check grep -Fq 'unsettled service state: activating/start-post' "$case_dir/run.log"
+        check test "$(cat "$case_dir/active")" = activating
+        if grep -Eq '^(stop|restart|reset-failed) ' "$case_dir/systemctl.log"; then fail 'took over an unrelated start'; fi
+      elif [[ $scenario == missing-ss || $scenario == linked-database ]]; then
         check test ! -s "$case_dir/probes"
         check test "$(cat "$case_dir/active")" = active
         if grep -q '^restart' "$case_dir/systemctl.log"; then fail 'restarted before preflight succeeded'; fi
@@ -184,12 +212,26 @@ for scenario in upgrade unchanged fresh-success restart-failure health-failure s
         fi
       elif [[ $scenario == corrupt-upload ]]; then
         check grep -Fq 'binary checksum mismatch' "$case_dir/run.log"; check test ! -s "$case_dir/probes"
-      elif [[ $scenario == rollback-failure ]]; then
+      elif [[ $scenario == rollback-failure || $scenario == loop-both-fail || $scenario == staging-cleanup ]]; then
         check grep -Fq "ROLLBACK FAILED; backup retained at $backups/" "$case_dir/run.log"
         kept=$(find "$backups" -name binary -type f); check cmp "$kept" "$fixture_bin"
         check cmp "$(dirname "$kept")/unit" "$case_dir/old.unit"; check grep -qx "port=$old_port" "$(dirname "$kept")/previous-state"
+        check grep -Fq 'ROLLBACK FAILED' "$(dirname "$kept")/deploy.log"
+        if [[ $scenario == staging-cleanup ]]; then
+          check test ! -e "$stage"
+          check test -n "$(find "$(dirname "$kept")" -name deploy.log -perm 0600 -type f -print)"
+          check test -z "$(find "$backups" -name 'vergen-deploy-log.*' -print)"
+        fi
+        if [[ $scenario == loop-both-fail ]]; then
+          check test "$(cat "$case_dir/active")" = failed
+          check grep -qx 'state=auto-restart' "$(dirname "$kept")/previous-state"
+        fi
       else
-        check grep -qx 'Previous deployment restored.' "$case_dir/run.log"
+        case $scenario in
+          disconnected-hup) check test "$rc" -eq 129 ;;
+          disconnected-restart) check test "$rc" -eq 1 ;;
+          *) check grep -qx 'Previous deployment restored.' "$case_dir/run.log" ;;
+        esac
         if [[ $scenario == inactive ]]; then
           check test "$(cat "$case_dir/active")" = inactive; check test "$(cat "$case_dir/enabled")" = disabled
           if grep -qx "$old_port" "$case_dir/probes"; then fail 'originally inactive service should not be started'; fi
@@ -199,7 +241,7 @@ for scenario in upgrade unchanged fresh-success restart-failure health-failure s
         fi
       fi ;;
   esac
-  if [[ $scenario != rollback-failure ]]; then check test -z "$(ls -A "$backups")"; fi
+  if [[ $scenario != rollback-failure && $scenario != loop-both-fail && $scenario != staging-cleanup ]]; then check test -z "$(ls -A "$backups")"; fi
   if [[ $scenario == fresh-success ]]; then
     check test -d "$data/downloads"
   else

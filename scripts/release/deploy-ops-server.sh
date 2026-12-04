@@ -81,9 +81,12 @@ roll_back() {
     ctl daemon-reload || return 1
     if [[ $previous_enabled == enabled ]]; then ctl enable "$name" || bad=1
     else ctl disable "$name" || bad=1; fi
-    if (( was_active )); then
+    if [[ $previous_state != inactive ]]; then
       # The candidate may have exhausted systemd's per-unit start limit.
-      ctl reset-failed "$name" && ctl restart "$name" && healthy "$previous_port" || bad=1
+      if ! { ctl reset-failed "$name" && ctl restart "$name" && healthy "$previous_port"; }; then
+        printf 'Previous files reinstated, but service health could not be confirmed (original state: %s).\n' "$previous_state" >&2
+        bad=1
+      fi
     else
       ctl stop "$name" || bad=1
       current=$(ctl show -p ActiveState --value "$name") && [[ $current == inactive ]] || bad=1
@@ -104,7 +107,7 @@ roll_back() {
 finish() {
   local rc=$1 keep=0
   trap - EXIT
-  trap '' HUP INT TERM
+  trap '' HUP INT TERM PIPE
   set +e
   if (( rc != 0 && switching )); then
     echo 'Activation failed; recovering the pre-deploy state.' >&2
@@ -115,7 +118,15 @@ finish() {
   fi
   if [[ -n $bin_tmp ]]; then sudo -n rm -f "$bin_tmp"; fi
   if [[ -n $unit_tmp ]]; then sudo -n rm -f "$unit_tmp"; fi
-  if [[ -n $backup ]] && (( ! keep )); then sudo -n rm -rf "$backup"; fi
+  if (( keep )); then
+    sudo -n install -m 0600 "$transaction_log" "$backup/deploy.log"
+  elif [[ -n $backup ]]; then
+    sudo -n rm -rf "$backup"
+  fi
+  # The transaction is over. A lost SSH reader must not determine its exit status.
+  if (( rc == 0 )); then cat "$transaction_log" >&3 2>/dev/null
+  else cat "$transaction_log" >&4 2>/dev/null; fi
+  rm -f -- "$transaction_log"
   exit "$rc"
 }
 
@@ -123,13 +134,20 @@ finish() {
 # temporary installed paths. The entrypoint below never takes such path inputs.
 run_transaction() (
   set -euo pipefail
-  local stage=$1 digest=$2 port=$3 binary=$4 unit=$5 data=$6 backup_dir=$7
-  local name=vergen-server.service backup='' bin_tmp='' unit_tmp='' previous_port=''
-  local had_release=0 was_active=0 previous_enabled='' switching=0 tried_enable=0 tried_start=0
-  local state exec_start actual dir source check
+  local stage=$1 digest=$2 port=$3 data=$6 backup_dir=$7
+  # EXIT can run after Bash unwinds function locals. The subshell owns all rollback state.
+  binary=$4 unit=$5 name=vergen-server.service
+  backup='' bin_tmp='' unit_tmp='' previous_port=''
+  had_release=0 previous_state=absent previous_enabled='' switching=0 tried_enable=0 tried_start=0
+  local substate exec_start actual dir source check
   local addr='--addr(=|[[:space:]]+)127[.]0[.]0[.]1:([1-9][0-9]{0,4})([;[:space:]]|$)'
-  trap 'finish $?' EXIT
+  # SSH cleanup may remove the upload directory while this transaction is still
+  # rolling back. Keep its private log outside staging until finish reports it.
+  transaction_log=$(mktemp "$backup_dir/vergen-deploy-log.XXXXXXXX")
+  exec 3>&1 4>&2 5>>"$transaction_log"
+  trap 'finish $? >&5 2>&1' EXIT
   trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+  exec >&5 2>&1
 
   command -v curl >/dev/null || die 'curl is required for health checks'
   listeners "$port" >/dev/null || die 'iproute2 ss with process information is required'
@@ -139,11 +157,18 @@ run_transaction() (
   if [[ -e $binary || -e $unit ]]; then
     [[ -f $binary && -f $unit ]] || die 'incomplete previous installation; no files were replaced'
     had_release=1
-    state=$(ctl show -p ActiveState --value "$name")
-    case $state in active) was_active=1 ;; inactive|failed) ;; *) die "unsettled service state: $state" ;; esac
+    previous_state=$(ctl show -p ActiveState --value "$name")
+    case $previous_state in
+      active|inactive|failed) ;;
+      activating)
+        substate=$(ctl show -p SubState --value "$name")
+        [[ $substate == auto-restart ]] || die "unsettled service state: activating/$substate"
+        previous_state=auto-restart ;;
+      *) die "unsettled service state: $previous_state" ;;
+    esac
     previous_enabled=$(ctl is-enabled "$name" || :)
     case $previous_enabled in enabled|disabled) ;; *) die "unmanaged unit enablement: $previous_enabled" ;; esac
-    if (( was_active )); then
+    if [[ $previous_state != inactive ]]; then
       exec_start=$(ctl show -p ExecStart --value "$name")
       [[ $exec_start =~ $addr ]] || die 'could not identify previous loopback health port'
       previous_port=${BASH_REMATCH[2]}
@@ -190,14 +215,16 @@ run_transaction() (
     sudo -n cp -p "$binary" "$backup/binary"
     sudo -n cp -p "$unit" "$backup/unit"
   fi
-  printf 'installed=%s\nactive=%s\nenabled=%s\nport=%s\n' "$had_release" "$was_active" "$previous_enabled" "$previous_port" |
+  printf 'installed=%s\nstate=%s\nenabled=%s\nport=%s\n' "$had_release" "$previous_state" "$previous_enabled" "$previous_port" |
     sudo -n tee "$backup/previous-state" >/dev/null
 
   switching=1
+  if [[ $previous_state == auto-restart ]]; then ctl stop "$name"; fi
   if [[ -n $bin_tmp ]]; then sudo -n mv -f "$bin_tmp" "$binary"; fi
   sudo -n mv -f "$unit_tmp" "$unit"
   ctl daemon-reload
   tried_enable=1; ctl enable "$name"
+  if [[ $previous_state == failed || $previous_state == auto-restart ]]; then ctl reset-failed "$name"; fi
   tried_start=1; ctl restart "$name"
   healthy "$port" || die 'candidate service failed health verification'
   echo 'Ops server active and healthy.'

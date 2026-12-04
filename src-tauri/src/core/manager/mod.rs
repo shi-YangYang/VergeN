@@ -2,6 +2,8 @@ mod config;
 pub(crate) use config::ConfigUpdateGuard;
 mod lifecycle;
 mod state;
+#[cfg(unix)]
+mod unix_sidecar;
 
 use anyhow::Result;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -14,7 +16,10 @@ use std::{
     },
     time::Instant,
 };
+#[cfg(windows)]
 use tauri_plugin_shell::process::CommandChild;
+#[cfg(unix)]
+use unix_sidecar::CommandChild;
 
 use crate::core::runstate::{RUN_STATE, RealEnv, RunStateStore};
 use crate::singleton;

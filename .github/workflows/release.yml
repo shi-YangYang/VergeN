@@ -23,6 +23,8 @@ jobs:
           HAS_DEPLOY_HOST: ${{ secrets.DEPLOY_HOST != '' }}
           HAS_DEPLOY_USER: ${{ secrets.DEPLOY_USER != '' }}
           HAS_DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY != '' }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
             echo "::error::Run the server deployment from main."
@@ -32,6 +34,14 @@ jobs:
             flag="HAS_$key"
             if [[ "${!flag}" != true ]]; then
               echo "::error::Missing required deployment configuration: $key"
+              exit 1
+            fi
+          done
+          for key in DEPLOY_PORT DEPLOY_SSH_PORT; do
+            port=${!key}
+            [[ -n "$port" ]] || continue
+            if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+              echo "::error::Invalid $key: use a port from 1 to 65535 or leave it empty."
               exit 1
             fi
           done
@@ -159,10 +169,18 @@ jobs:
           ssh -T vergen-target "bash -s -- '$STAGE' '$SERVER_SHA256' '$port'" < scripts/release/deploy-ops-server.sh
       - name: Clean up uploaded files
         if: always() && steps.staging.outputs.dir != ''
+        continue-on-error: true
         timeout-minutes: 1
         shell: bash
         env:
           STAGE: ${{ steps.staging.outputs.dir }}
         run: |
-          [[ "$STAGE" =~ ^/tmp/vergen-deploy\.[a-zA-Z0-9]{12}$ ]] || exit 1
-          ssh -T vergen-target "rm -rf -- '$STAGE'"
+          if ! [[ "$STAGE" =~ ^/tmp/vergen-deploy\.[a-zA-Z0-9]{12}$ ]]; then
+            echo "::warning::Cleanup skipped: unrecognized upload directory."
+            exit 1
+          fi
+          timeout --kill-after=5s 30s ssh -n -T vergen-target "rm -rf -- '$STAGE'" || {
+            status=$?
+            echo "::warning::Could not remove temporary upload directory $STAGE (cleanup exit $status)."
+            exit "$status"
+          }

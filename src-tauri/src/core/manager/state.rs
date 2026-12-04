@@ -183,8 +183,6 @@ impl CoreManager {
         #[cfg(unix)]
         discard_unwritable_core_cache(&config_dir);
 
-        #[cfg(unix)]
-        let previous_mask = unsafe { tauri_plugin_clash_verge_sysinfo::libc::umask(0o077) };
         let command = app_handle
             .shell()
             .sidecar(clash_core.as_str())
@@ -206,7 +204,11 @@ impl CoreManager {
             "LISTEN_NAMEDPIPE_SDDL",
             crate::core::owner_identity::current_user_pipe_sddl()?,
         );
-        let (mut rx, child) = command.spawn().map_err(|error| {
+        #[cfg(unix)]
+        let spawned = super::unix_sidecar::spawn(command.into());
+        #[cfg(windows)]
+        let spawned = command.spawn();
+        let (mut rx, child) = spawned.map_err(|error| {
             anyhow::anyhow!(
                 "failed to start sidecar core {clash_core:?} with config {} and data directory {}: {error:#}",
                 config_file.display(),
@@ -234,11 +236,6 @@ impl CoreManager {
                     return Err(error);
                 }
             }
-        };
-
-        #[cfg(unix)]
-        unsafe {
-            tauri_plugin_clash_verge_sysinfo::libc::umask(previous_mask)
         };
 
         let pid = child.pid();
@@ -392,20 +389,21 @@ impl CoreManager {
     async fn clear_terminated_sidecar(&self, pid: u32, generation: u64) {
         let _life = self.lifecycle_lock.lock().await;
         // Another start/stop may have won the lock after this child's exit notification.
-        if let Some(result) = self
+        let Some(result) = self
             .finish_sidecar_exit(self.get_running_sidecar_pid(), pid, generation, proxy_control::clear)
             .await
-        {
-            if let Err(error) = result {
-                logging!(
-                    warn,
-                    Type::Core,
-                    "could not restore the system proxy after Sidecar exit: {error:#}"
-                );
-            }
-            #[cfg(target_os = "macos")]
-            crate::utils::resolve::dns::sync_public_dns().await;
+        else {
+            return;
+        };
+        if let Err(error) = result {
+            logging!(
+                warn,
+                Type::Core,
+                "could not restore the system proxy after Sidecar exit: {error:#}"
+            );
         }
+        #[cfg(target_os = "macos")]
+        crate::utils::resolve::dns::sync_public_dns().await;
     }
 
     async fn finish_sidecar_exit(

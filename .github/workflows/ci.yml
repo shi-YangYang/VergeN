@@ -103,7 +103,13 @@ jobs:
           )
           case "$RUNNER_OS" in
             Windows) required+=(ip_helper_matches_the_address_not_just_the_port an_ipv6_wildcard_can_be_ipv6_only_or_dual_stack) ;;
-            macOS) required+=(launch_agent_passes_one_argument_without_keep_alive) ;;
+            macOS)
+              required+=(
+                launch_agent_passes_one_argument_without_keep_alive
+                only_the_sidecar_gets_the_private_mask
+                killing_the_sidecar_reaps_and_reports_the_signal
+              )
+              ;;
             *) exit 1 ;;
           esac
           results=$(mktemp)

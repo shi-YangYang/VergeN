@@ -65,9 +65,11 @@ VergeN 是基于 [clash-verge-rev](https://github.com/clash-verge-rev/clash-verg
 
 在 GitHub Actions 中手动运行 Release 工作流,选择 `main` 分支即可,无需填写客户端版本号。CD 只有两个任务:构建 Linux amd64 运维服务(包含管理面板),然后部署并重启服务。客户端安装包由独立工作流或本地构建,不再由 CD 构建或上传。推送 tag 不会触发部署,服务器 CD 也不创建 GitHub Release。
 
-首先配置 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`；缺少任何一项，Release 会在构建前失败。部署账号需要免密 sudo，服务器需要 `curl` 和 `ss`（Ubuntu 的 `iproute2` 软件包）。可选配置是 `DEPLOY_SSH_PORT`（默认 22）和 `DEPLOY_PORT`（服务监听本机端口，默认 8080）。对外访问仍走已有的 Caddy。程序 SHA256 未变时跳过二进制上传。
+首先配置 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`。可选配置是 `DEPLOY_SSH_PORT`（默认 22）和 `DEPLOY_PORT`（服务监听本机端口，默认 8080）。缺少必填项或端口不在 1–65535 范围内，Release 会在构建前失败。部署账号需要免密 sudo，服务器需要 `curl` 和 `ss`（Ubuntu 的 `iproute2` 软件包）。对外访问仍走已有的 Caddy。程序 SHA256 未变时跳过二进制上传。
 
-重启或健康检查失败时，部署会还原原来的程序和 systemd 配置，并复查之前运行的服务。即使旧版恢复，本次 Release 仍显示失败。首次安装没有旧版可恢复。这个过程不回滚数据库或已上传的安装包。
+部署可以用健康版本替换已触发启动限流或正在等待自动重启的服务。若新版重启或健康检查失败，会还原原程序和 systemd 配置；即使 SSH 日志中断也会尝试恢复。回退后仍不健康时，服务器会保留备份和部署日志。首次安装没有旧版可恢复。这个过程不回滚数据库或已上传的安装包。
+
+即使回退成功，本次 Release 仍显示失败。反过来，如果服务已成功上线，只是最后清理临时上传目录失败，Actions 会给出警告，不需要重新部署。
 
 ## GitHub 客户端打包
 
