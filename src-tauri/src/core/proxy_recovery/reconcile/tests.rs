@@ -12,7 +12,7 @@ struct Fake {
     value: Cell<u8>,
     writes: Cell<usize>,
     fail_first: Cell<bool>,
-    live: Cell<bool>,
+    live: Cell<Option<bool>>,
 }
 
 impl Fake {
@@ -21,7 +21,7 @@ impl Fake {
             value: Cell::new(value),
             writes: Cell::new(0),
             fail_first: Cell::new(false),
-            live: Cell::new(false),
+            live: Cell::new(Some(false)),
         }
     }
 }
@@ -51,8 +51,10 @@ impl Settings<u8> for Fake {
     fn restored(&self, current: &u8, _: &u8, orig: &u8) -> bool {
         current == orig
     }
-    fn live(&self, _: &Entry<u8>, _: &u8) -> bool {
-        self.live.get()
+    fn live(&self, _: &Entry<u8>, _: &u8) -> Result<bool> {
+        self.live
+            .get()
+            .ok_or_else(|| anyhow::Error::new(super::super::RecoveryDeferred("temporarily indeterminate")))
     }
 }
 
@@ -108,11 +110,11 @@ fn no_receipt_live_listener_and_foreign_replacement_are_left_alone() -> Result<(
     assert_eq!(os.writes.get(), 0);
     store.entries.insert(SCOPE.into(), receipt(COMPANY_PAC, false));
     os.value.set(OURS);
-    os.live.set(true);
+    os.live.set(Some(true));
     release_scope(&mut store, SCOPE, true, &os)?;
     assert!(store.entries.contains_key(SCOPE));
     os.value.set(OTHER);
-    os.live.set(false);
+    os.live.set(Some(false));
     release_scope(&mut store, SCOPE, true, &os)?;
     assert_eq!(os.value.get(), OTHER);
     assert_eq!(os.writes.get(), 0);
@@ -182,8 +184,8 @@ fn changing_one_routing_store_does_not_abandon_other_stores_after_a_restart() ->
         fn restored(&self, s: &u8, _: &u8, o: &u8) -> bool {
             s == o
         }
-        fn live(&self, _: &Entry<u8>, _: &u8) -> bool {
-            false
+        fn live(&self, _: &Entry<u8>, _: &u8) -> Result<bool> {
+            Ok(false)
         }
     }
     let dir = tempfile::tempdir()?;
@@ -225,5 +227,56 @@ fn changing_one_routing_store_does_not_abandon_other_stores_after_a_restart() ->
             ("KDE", OTHER),
         ])
     );
+    Ok(())
+}
+
+#[test]
+fn an_uncertain_login_keeps_the_receipt_then_rechecks_current_settings() -> Result<()> {
+    use super::super::login_with_retry;
+    use crate::utils::retry::RetryPolicy;
+    use std::{num::NonZeroUsize, time::Duration};
+
+    for next_state in [Some(OURS), Some(OTHER), None] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("receipt");
+        let mut store = Journal::open(&path)?;
+        store.entries.insert(SCOPE.into(), receipt(COMPANY_PAC, false));
+        store.save()?;
+        drop(store);
+
+        let os = Fake::new(OURS);
+        let mut calls = 0;
+        let result = login_with_retry(
+            RetryPolicy::fixed(NonZeroUsize::MIN.saturating_add(2), Duration::ZERO),
+            || {
+                calls += 1;
+                let mut store = Journal::open(&path)?;
+                assert!(store.entries.contains_key(SCOPE));
+                if calls == 1 || next_state.is_none() {
+                    os.live.set(None);
+                } else if let Some(value) = next_state {
+                    os.value.set(value); // Someone may replace the proxy between attempts.
+                    os.live.set(Some(false));
+                }
+                release_scope(&mut store, SCOPE, true, &os)?;
+                store.save()
+            },
+        );
+        assert_eq!(result.is_ok(), next_state.is_some());
+        assert_eq!(calls, if next_state.is_some() { 2 } else { 3 });
+        assert_eq!(os.writes.get(), usize::from(next_state == Some(OURS)));
+        assert_eq!(
+            os.value.get(),
+            match next_state {
+                Some(OURS) => COMPANY_PAC,
+                Some(state) => state,
+                None => OURS,
+            }
+        );
+        assert_eq!(
+            Journal::<u8>::open(&path)?.entries.contains_key(SCOPE),
+            next_state.is_none()
+        );
+    }
     Ok(())
 }

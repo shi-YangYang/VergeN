@@ -10,16 +10,18 @@ mod platform;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod platform;
+mod probe;
 mod reconcile;
 
+use crate::utils::retry::{RetryError, RetryPolicy, retry_sync};
 use anyhow::{Context as _, Result, bail, ensure};
 use journal::{Entry, Journal, Pending};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, TryLockError},
-    io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    net::IpAddr,
+    num::NonZeroUsize,
     path::PathBuf,
     time::Duration,
 };
@@ -308,30 +310,6 @@ impl Intent {
     }
 }
 
-impl Endpoint {
-    fn may_be_live(&self) -> bool {
-        fn listening(ip: IpAddr, port: u16) -> bool {
-            TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(180)).map_or_else(
-                |err| {
-                    !matches!(
-                        err.kind(),
-                        ErrorKind::ConnectionRefused | ErrorKind::AddrNotAvailable | ErrorKind::Unsupported
-                    )
-                },
-                |_| true,
-            )
-        }
-        match self {
-            Self::Loopback { address, port } => listening(*address, *port),
-            Self::Localhost(port) => {
-                listening(Ipv4Addr::LOCALHOST.into(), *port) || listening(Ipv6Addr::LOCALHOST.into(), *port)
-            }
-            // Never probe a corporate host (or treat a connection failure to it as permission to bypass it).
-            Self::Unverified => true,
-        }
-    }
-}
-
 fn interrupted(pending: &Pending<platform::State>, current: &platform::State) -> bool {
     match &pending.intent {
         Intent::Enable(target) => platform::can_resume_apply(&pending.before, current, target),
@@ -399,8 +377,13 @@ impl reconcile::Settings<platform::State> for NativeSettings {
     fn restored(&self, current: &platform::State, written: &platform::State, original: &platform::State) -> bool {
         is_restored(current, written, original)
     }
-    fn live(&self, entry: &Entry<platform::State>, current: &platform::State) -> bool {
-        entry.current_endpoint(current).is_some_and(|e| e.may_be_live())
+    fn live(&self, entry: &Entry<platform::State>, current: &platform::State) -> Result<bool> {
+        let Some(endpoint) = entry.current_endpoint(current) else {
+            return Ok(false);
+        };
+        endpoint.is_listening().context(RecoveryDeferred(
+            "could not determine whether the local proxy is listening",
+        ))
     }
 }
 
@@ -414,19 +397,24 @@ fn release(headless: bool) -> Result<()> {
         return Ok(());
     }
     let Some(mut store) = NativeJournal::acquire(&path, !headless)? else {
-        return Ok(());
+        return Err(anyhow::Error::new(RecoveryDeferred(
+            "another process is updating the proxy receipt",
+        )));
     };
-    let check_listener = headless || OWNER.lock().is_none();
-    let _no_active_instance = if headless {
+    let owns_locally = OWNER.lock().is_some();
+    if headless && owns_locally {
+        return Ok(());
+    }
+    let check_listener = !owns_locally;
+    // A read-only recovery pass is not itself an owner: keep its lock only while examining the receipt.
+    let _no_active_instance = if check_listener {
         let file = store.open_owner()?;
         match file.try_lock() {
             Ok(()) => Some(file),
-            Err(TryLockError::WouldBlock) => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Err(TryLockError::WouldBlock) if headless => return Ok(()),
+            Err(error) => return Err(anyhow::Error::from(error).context("another instance may own the system proxy")),
         }
     } else {
-        // Don't release another running instance's receipt, even on normal cleanup.
-        claim(&store)?;
         None
     };
     let mut first_error = None;
@@ -439,8 +427,35 @@ fn release(headless: bool) -> Result<()> {
     first_error.map_or(Ok(()), Err)
 }
 
+#[derive(Debug)]
+struct RecoveryDeferred(&'static str);
+
+impl std::fmt::Display for RecoveryDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for RecoveryDeferred {}
+
+fn login_with_retry(policy: RetryPolicy, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+    retry_sync(policy, |_| {
+        check().map_err(|error| {
+            if error.is::<RecoveryDeferred>() {
+                RetryError::Retry(error)
+            } else {
+                RetryError::Stop(error)
+            }
+        })
+    })
+}
+
 pub(crate) fn at_login() -> Result<()> {
-    release(true)
+    // A delayed port response or busy writer is not a successful recovery. Drop locks between
+    // attempts and reread ownership/settings; on exhaustion retain the receipt and report failure.
+    login_with_retry(
+        RetryPolicy::fixed(NonZeroUsize::MIN.saturating_add(2), Duration::from_millis(150)),
+        || release(true),
+    )
 }
 
 pub(super) async fn release_owned() -> Result<()> {

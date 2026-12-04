@@ -73,6 +73,61 @@ jobs:
       - name: Tests
         run: cargo test
 
+  native-proxy:
+    name: Native proxy recovery (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, macos-15]
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - name: Run native recovery and core-exit regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            bound_but_not_listening_and_listening_loopback_are_distinct
+            an_uncertain_login_keeps_the_receipt_then_rechecks_current_settings
+            only_the_confirmed_current_sidecar_exit_releases_the_proxy
+            a_stale_monitor_cannot_displace_a_newer_session
+          )
+          case "$RUNNER_OS" in
+            Windows) required+=(ip_helper_matches_the_address_not_just_the_port an_ipv6_wildcard_can_be_ipv6_only_or_dual_stack) ;;
+            macOS)
+              required+=(
+                launch_agent_passes_one_argument_without_keep_alive
+                only_the_sidecar_gets_the_private_mask
+                killing_the_sidecar_reaps_and_reports_the_signal
+              )
+              ;;
+            *) exit 1 ;;
+          esac
+          results=$(mktemp)
+          trap 'rm -f "$results"' EXIT
+          # The clippy feature supplies Tauri's test context and Windows manifest, not a mock network stack.
+          cargo test --locked -p vergen --features clippy --lib -- \
+            --format pretty --color never --test-threads=1 core::proxy_recovery:: "${required[@]}" | tee "$results"
+          # libtest exits successfully even when no test matches a filter.
+          for name in "${required[@]}"; do
+            grep -Fq "::$name ... ok" "$results" || { echo "::error::Missing passing native test: $name"; exit 1; }
+          done
+
+  android-native:
+    name: Android native VPN recovery
+    permissions:
+      contents: read
+    uses: ./.github/workflows/android-native-regression.yml
+
   server:
     name: Server checks
     runs-on: ubuntu-latest
@@ -102,3 +157,5 @@ jobs:
       - name: Tests
         run: go test ./...
         working-directory: server
+      - name: Exercise ops deployment and rollback without SSH
+        run: bash tests/tooling/deploy-ops-server.test.sh

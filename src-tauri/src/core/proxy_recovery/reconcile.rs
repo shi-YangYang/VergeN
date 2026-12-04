@@ -12,7 +12,7 @@ pub(super) trait Settings<S> {
     fn prefix(&self, pending: &Pending<S>, current: &S) -> bool;
     fn restoring(&self, current: &S, written: &S, original: &S) -> bool;
     fn restored(&self, current: &S, written: &S, original: &S) -> bool;
-    fn live(&self, entry: &Entry<S>, current: &S) -> bool;
+    fn live(&self, entry: &Entry<S>, current: &S) -> Result<bool>;
 }
 
 pub(super) fn restore<S: Clone + Eq + Serialize + DeserializeOwned>(
@@ -54,7 +54,7 @@ pub(super) fn release_scope<S: Clone + Eq + Serialize + DeserializeOwned>(
         store.entries.remove(scope);
         return Ok(());
     };
-    if current != entry.original && check_listener && io.live(entry, &current) {
+    if current != entry.original && check_listener && io.live(entry, &current)? {
         return Ok(());
     }
     if let Some(written) = entry.restoring.clone() {

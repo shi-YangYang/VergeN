@@ -1755,13 +1755,14 @@ async fn recover_after_owner_loss(
     let Some(recovery_generation) = claim_owner_recovery_generation(&OWNER_MONITOR_GENERATION, generation) else {
         return;
     };
-    manager.invalidate_core_readiness();
     let _lifecycle = manager.lifecycle_lock.lock().await;
     if OWNER_MONITOR_GENERATION.load(Ordering::Acquire) != recovery_generation
         || !matches!(*manager.get_running_mode(), RunningMode::Service)
     {
         return;
     }
+    // A replacement can start while the old monitor is waiting for the lifecycle lock.
+    manager.invalidate_core_readiness();
     recover_after_owner_loss_while_locked(reason).await;
     // Still under the lifecycle lock, so a later start is the one that clears it.
     if let (OwnerRecoveryReason::SameOwnerFailure, Some(status)) = (reason, status) {

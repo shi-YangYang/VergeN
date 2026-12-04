@@ -1,0 +1,83 @@
+name: Android native regression
+
+on: workflow_call
+
+permissions:
+  contents: read
+
+env:
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  arm64-bridge:
+    name: Compile ARM64 JNI and Kotlin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle.kts
+            android/gradle/libs.versions.toml
+            android/gradle/wrapper/gradle-wrapper.properties
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: android/core/src/foss/golang/clash/go.mod
+          cache-dependency-path: |
+            android/core/src/foss/golang/go.sum
+            android/core/src/foss/golang/clash/go.sum
+            android/core/src/main/golang/go.sum
+      - name: Install the build SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            'platforms;android-35' 'build-tools;35.0.0' "ndk;$NDK_VERSION" 'cmake;3.22.1'
+      - name: Build the release ABI without a signing key
+        working-directory: android
+        run: ./gradlew --no-daemon --console=plain ':core:buildCMakeDebug[arm64-v8a]' :service:compileAlphaDebugKotlin
+
+  tun-emulator:
+    name: Run TUN descriptor tests on Android x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: android/core/src/foss/golang/clash/go.mod
+          cache-dependency-path: |
+            android/core/src/main/golang/go.sum
+            android/core/src/foss/golang/clash/go.sum
+      - name: Require KVM on the hosted runner
+        run: |
+          test -c /dev/kvm
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+      - name: Cross-compile the test executable for the emulator ABI
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK_VERSION" \
+            bash scripts/test-android-tun.sh build x86_64 "$RUNNER_TEMP/vergen-tun.test"
+      - name: Execute the native tests on Android 14
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disk-size: 2G
+          disable-linux-hw-accel: false
+          emulator-boot-timeout: 600
+          script: bash scripts/test-android-tun.sh run x86_64 "$RUNNER_TEMP/vergen-tun.test"

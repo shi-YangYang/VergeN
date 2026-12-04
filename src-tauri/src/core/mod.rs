@@ -22,6 +22,8 @@ pub mod tray;
 pub mod updater;
 pub mod validate;
 pub mod win_uwp;
+#[cfg(windows)]
+mod windows_tcp;
 
 pub use self::{manager::CoreManager, timer::Timer, updater::SilentUpdater};
 pub use notify::{handle, notification};
