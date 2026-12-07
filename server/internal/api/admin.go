@@ -634,13 +634,29 @@ func (a *Server) handleAdminDeleteRelease(w http.ResponseWriter, r *http.Request
 		fail(w, http.StatusBadRequest, "bad_request", "invalid release id")
 		return
 	}
-	found, err := a.store.DeleteRelease(id)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, "internal_error", "internal error")
+	expected, provided := r.URL.Query()["expected"]
+	if provided && (len(expected) != 1 || (expected[0] != "history" && expected[0] != "current")) {
+		fail(w, http.StatusBadRequest, "bad_request", "expected must be history or current")
 		return
 	}
-	if !found {
+	role := ""
+	if provided {
+		role = expected[0]
+	}
+	err = a.removeRelease(id, role, r.Host)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
 		fail(w, http.StatusNotFound, "release_not_found", "release does not exist")
+		return
+	case errors.Is(err, errReleaseRoleChanged):
+		fail(w, http.StatusConflict, "release_role_changed", "版本状态已变化，请刷新后重新确认")
+		return
+	case errors.Is(err, errHistoryConfirmationRequired):
+		fail(w, http.StatusConflict, "history_cleanup_confirmation_required", "删除历史版本会同时清理文件。请刷新管理页面后重新确认，本次未执行删除。")
+		return
+	case err != nil:
+		slog.Error("release deletion failed", "id", id, "err", err)
+		fail(w, http.StatusInternalServerError, "release_delete_failed", "未能完成版本或文件清理，请重试")
 		return
 	}
 	_ = a.store.BumpConfigVersion()

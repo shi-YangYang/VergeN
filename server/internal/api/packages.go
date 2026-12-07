@@ -148,6 +148,9 @@ func (a *Server) handleAdminUploadPackage(w http.ResponseWriter, r *http.Request
 		packageUploadError(w, err)
 		return
 	}
+	// Stream outside the lock; serialize only making the file visible with publication and cleanup.
+	a.publicationMu.Lock()
+	defer a.publicationMu.Unlock()
 	// Linking publishes the completed file atomically without replacing a concurrent upload.
 	if err := os.Link(temp.Name(), target); err != nil {
 		if errors.Is(err, os.ErrExist) {

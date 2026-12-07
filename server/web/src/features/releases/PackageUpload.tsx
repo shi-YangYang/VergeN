@@ -1,13 +1,5 @@
 import CloudUploadOutlined from '@mui/icons-material/CloudUploadOutlined'
 import Button from '@mui/material/Button'
-import Dialog from '@mui/material/Dialog'
-import DialogActions from '@mui/material/DialogActions'
-import DialogContent from '@mui/material/DialogContent'
-import DialogTitle from '@mui/material/DialogTitle'
-import List from '@mui/material/List'
-import ListItemButton from '@mui/material/ListItemButton'
-import ListItemText from '@mui/material/ListItemText'
-import Stack from '@mui/material/Stack'
 import { useRef, useState } from 'react'
 
 import { useMessage } from '../../components/message-context'
@@ -44,16 +36,11 @@ export function PackageUpload({
   onFile: (file: File) => void
 }) {
   const inputRef = useRef<HTMLInputElement>(null)
-  const directoryRef = useRef<HTMLInputElement>(null)
   const [useStandardInput, setUseStandardInput] = useState(false)
-  const [matches, setMatches] = useState<File[] | null>(null)
   const message = useMessage()
   const description = platform + ' ' + label
-  const compatible = (name: string) =>
-    isSelectableReleaseFile(name, accept, version, expectedName)
-  const close = () => setMatches(null)
   const take = (file: File) => {
-    if (!compatible(file.name)) {
+    if (!isSelectableReleaseFile(file.name, accept, version, expectedName)) {
       message.error(
         expectedName
           ? '请选择与更新文件配套的 ' + expectedName
@@ -65,7 +52,6 @@ export function PackageUpload({
       )
       return
     }
-    close()
     onFile(file)
   }
 
@@ -104,32 +90,17 @@ export function PackageUpload({
 
   return (
     <>
-      <Stack sx={{ minWidth: 0, maxWidth: '100%', alignItems: 'flex-start' }}>
-        <Button
-          type="button"
-          variant="outlined"
-          className="package-upload"
-          disabled={disabled}
-          aria-label={description}
-          startIcon={<CloudUploadOutlined />}
-          onClick={() => void chooseSingleFile()}
-        >
-          {label}
-        </Button>
-        {typeof HTMLInputElement !== 'undefined' &&
-          'webkitdirectory' in HTMLInputElement.prototype && (
-            <Button
-              type="button"
-              size="small"
-              variant="text"
-              disabled={disabled}
-              aria-label={description + '：筛选文件夹'}
-              onClick={() => directoryRef.current?.click()}
-            >
-              筛选文件夹
-            </Button>
-          )}
-      </Stack>
+      <Button
+        type="button"
+        variant="outlined"
+        className="package-upload"
+        disabled={disabled}
+        aria-label={description}
+        startIcon={<CloudUploadOutlined />}
+        onClick={() => void chooseSingleFile()}
+      >
+        {label}
+      </Button>
       <input
         ref={inputRef}
         type="file"
@@ -142,51 +113,6 @@ export function PackageUpload({
           if (f) take(f)
         }}
       />
-      <input
-        ref={directoryRef}
-        type="file"
-        hidden
-        multiple
-        {...{ webkitdirectory: '' }}
-        aria-label={description + '：选择文件夹'}
-        onChange={(e) => {
-          const files = Array.from(e.currentTarget.files ?? [])
-          e.currentTarget.value = ''
-          setMatches(files.filter((f) => compatible(f.name)))
-        }}
-      />
-      <Dialog
-        open={matches !== null}
-        onClose={close}
-        fullWidth
-        maxWidth="sm"
-        aria-label={description}
-      >
-        <DialogTitle>{description}</DialogTitle>
-        <DialogContent>
-          {matches &&
-            (matches.length ? (
-              <List aria-label="匹配的文件">
-                {matches.map((f) => (
-                  <ListItemButton
-                    key={f.webkitRelativePath}
-                    onClick={() => take(f)}
-                  >
-                    <ListItemText
-                      primary={f.name}
-                      secondary={f.webkitRelativePath}
-                    />
-                  </ListItemButton>
-                ))}
-              </List>
-            ) : (
-              <p>此文件夹没有匹配的文件。</p>
-            ))}
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={close}>取消</Button>
-        </DialogActions>
-      </Dialog>
     </>
   )
 }

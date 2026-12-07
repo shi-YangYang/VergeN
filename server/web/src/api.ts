@@ -111,7 +111,9 @@ async function request<T>(
     const message =
       data?.error?.code === 'invalid_updater'
         ? '签名校验失败：请使用所选更新文件同一次构建生成的 .sig 文件，并确认版本号与签名密钥正确'
-        : (data?.error?.message ?? `请求失败 (${response.status})`)
+        : data?.error?.code === 'release_role_changed'
+          ? '版本状态已变化，本次未删除。请查看最新版本列表后重新确认。'
+          : (data?.error?.message ?? `请求失败 (${response.status})`)
     throw new Error(message)
   }
   return data as T
@@ -232,8 +234,13 @@ export async function createRelease(payload: {
   })
 }
 
-export async function deleteRelease(id: number) {
-  return request<null>(`/admin/releases/${id}`, { method: 'DELETE' })
+export async function deleteRelease(
+  id: number,
+  expected: 'current' | 'history',
+) {
+  return request<null>(`/admin/releases/${id}?expected=${expected}`, {
+    method: 'DELETE',
+  })
 }
 
 export interface PackageFile {
