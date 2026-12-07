@@ -592,7 +592,7 @@ func updaterPlatforms(raw string) []string {
 }
 
 // PublishRelease commits the download links and updater feed as one version.
-func (s *Store) PublishRelease(r *Release, manifest string, now time.Time) (*Release, error) {
+func (s *Store) PublishRelease(r *Release, manifest string, localFiles []string, now time.Time) (*Release, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -642,6 +642,15 @@ func (s *Store) PublishRelease(r *Release, manifest string, now time.Time) (*Rel
 			return nil, err
 		}
 	}
+	// Unlike legacy external links, these names were verified against the local file library.
+	// Keep their ownership even when the panel is later accessed through another hostname.
+	names, err := json.Marshal(localFiles)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES (?, ?)`, releaseFilesKey(id), string(names)); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -654,6 +663,20 @@ func (s *Store) PublishRelease(r *Release, manifest string, now time.Time) (*Rel
 func (s *Store) ReleaseUpdater(id int64) (string, error) {
 	raw, _, err := s.GetSetting(releaseUpdaterKey(id))
 	return raw, err
+}
+
+func releaseFilesKey(id int64) string {
+	return "release_files_" + strconv.FormatInt(id, 10)
+}
+
+func (s *Store) ReleaseFiles(id int64) ([]string, error) {
+	raw, found, err := s.GetSetting(releaseFilesKey(id))
+	if err != nil || !found {
+		return nil, err
+	}
+	var names []string
+	err = json.Unmarshal([]byte(raw), &names)
+	return names, err
 }
 
 func time_now_or(stored, now int64) int64 {
@@ -681,7 +704,7 @@ func (s *Store) DeleteRelease(id int64) (bool, error) {
 	if err != nil || n == 0 {
 		return false, err
 	}
-	if _, err := tx.Exec(`DELETE FROM settings WHERE key = ?`, releaseUpdaterKey(id)); err != nil {
+	if _, err := tx.Exec(`DELETE FROM settings WHERE key IN (?, ?)`, releaseUpdaterKey(id), releaseFilesKey(id)); err != nil {
 		return false, err
 	}
 	if id == latestID {

@@ -44,6 +44,11 @@ func NewServer(s *store.Store, downloadsDir string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reconcile any interrupted file moves before serving downloads. An unavailable
+	// downloads volume must not prevent the rest of the ops panel from starting.
+	if err := recoverReleaseStages(s, downloadsDir); err != nil {
+		slog.Error("interrupted release file cleanup needs attention", "err", err)
+	}
 	return &Server{
 		store:            s,
 		secret:           secret,

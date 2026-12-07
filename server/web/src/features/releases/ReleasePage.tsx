@@ -112,7 +112,23 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     [],
   )
   const receivePackages = useCallback(
-    (data: { packages: PackageFile[] }) => setPackages(data.packages),
+    ({ packages }: { packages: PackageFile[] }) => {
+      setPackages(packages)
+      const names = new Set(packages.map((file) => file.name))
+      const keepAvailable = (values: Record<string, string>) =>
+        Object.fromEntries(
+          Object.entries(values).filter(([, name]) => names.has(name)),
+        )
+      setSelected(keepAvailable)
+      setUpdates(keepAvailable)
+      setSignatures((values) =>
+        Object.fromEntries(
+          Object.entries(values).filter(([, signature]) =>
+            names.has(signature.name.slice(0, -'.sig'.length)),
+          ),
+        ),
+      )
+    },
     [],
   )
   const releaseRead = useListRead(listReleases, receiveReleases)
@@ -330,18 +346,36 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     }
   }
 
-  const removeRelease = (release: AdminRelease) =>
+  const historyCleanup =
+    '对应版本的文件将从文件库永久删除，包括上传后未选用的文件。其他版本仍在使用的文件会保留。'
+
+  const refreshCatalog = () =>
+    Promise.all([releaseRead.reload(), packageRead.reload()])
+
+  const removeRelease = (release: AdminRelease) => {
+    const expected = releases[0]?.id === release.id ? 'current' : 'history'
     setRemoval({
       action: 'delete-release',
       title: `删除版本 v${release.version}？`,
-      description: '该版本将从下载页移除，安装包文件仍然保留。',
+      description:
+        expected === 'current'
+          ? '当前版本将从下载页移除，文件保留在文件库。若有上一版本，将恢复其在线更新配置。'
+          : `该历史版本将从下载页移除。${historyCleanup}`,
       run: async () => {
-        await deleteRelease(release.id)
-        setReleases((value) => value.filter(({ id }) => id !== release.id))
-        setSelectedHistory((value) => value.filter((id) => id !== release.id))
+        try {
+          await deleteRelease(release.id, expected)
+          setReleases((value) => value.filter(({ id }) => id !== release.id))
+          setSelectedHistory((value) => value.filter((id) => id !== release.id))
+        } catch (err) {
+          setRemoval(null)
+          throw err
+        } finally {
+          await refreshCatalog()
+        }
         message.success(`v${release.version} 已删除`)
       },
     })
+  }
 
   const removeSelectedHistory = () => {
     if (busy || !selectedHistoricalReleases.length) return
@@ -351,15 +385,16 @@ export function ReleasePage({ section }: { section: ReleaseSection }) {
     setRemoval({
       action: 'delete-history',
       title: `删除选中的 ${selectedHistoricalReleases.length} 个历史版本？`,
-      description: `${versions} 将从下载页移除，安装包文件仍然保留。`,
+      description: `${versions} 将从下载页移除。${historyCleanup}`,
       run: async () => {
         const { deleted, failed } = await deleteHistoricalReleases(
           releases,
           selectedHistory,
-          deleteRelease,
+          (id) => deleteRelease(id, 'history'),
         )
         setReleases((value) => value.filter(({ id }) => !deleted.includes(id)))
         setSelectedHistory(failed.map(({ id }) => id))
+        await refreshCatalog()
         if (failed.length)
           message.error(
             `已删除 ${deleted.length} 个历史版本。以下版本删除失败，可重试：${failed.map((release) => `v${release.version}（${alertContext(release.error)}）`).join('、')}`,

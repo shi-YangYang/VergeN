@@ -32,6 +32,7 @@ type updaterManifest struct {
 	Version   string                     `json:"version"`
 	Notes     string                     `json:"notes"`
 	PubDate   string                     `json:"pub_date"`
+	URL       string                     `json:"url,omitempty"` // A legacy single-target feed may omit platforms.
 	Platforms map[string]updaterArtifact `json:"platforms"`
 }
 
@@ -88,7 +89,7 @@ func (a *Server) publishRelease(w http.ResponseWriter, req releasePayload) {
 	now := time.Now()
 	release := &store.Release{Version: req.Version, Notes: req.Notes, PubDate: now.Unix()}
 	urls := map[string]*string{"windows": &release.WinURL, "macos": &release.MacURL, "linux": &release.LinuxURL, "android": &release.AndroidURL}
-	count := 0
+	var localFiles []string
 	for platform, name := range req.Packages {
 		destination, ok := urls[platform]
 		if !ok {
@@ -104,9 +105,9 @@ func (a *Server) publishRelease(w http.ResponseWriter, req releasePayload) {
 			return
 		}
 		*destination = fileURL(name)
-		count++
+		localFiles = append(localFiles, name)
 	}
-	if count == 0 {
+	if len(localFiles) == 0 {
 		fail(w, http.StatusBadRequest, "invalid_package", "select at least one installer")
 		return
 	}
@@ -122,6 +123,7 @@ func (a *Server) publishRelease(w http.ResponseWriter, req releasePayload) {
 			fail(w, http.StatusBadRequest, "invalid_updater", "updater package and signature must match this platform, version and the client signing key")
 			return
 		}
+		localFiles = append(localFiles, artifact.Name)
 		manifest.Platforms[target] = updaterArtifact{URL: fileURL(artifact.Name), Signature: artifact.Signature}
 	}
 	raw := ""
@@ -133,7 +135,7 @@ func (a *Server) publishRelease(w http.ResponseWriter, req releasePayload) {
 		}
 		raw = string(encoded)
 	}
-	created, err := a.store.PublishRelease(release, raw, now)
+	created, err := a.store.PublishRelease(release, raw, localFiles, now)
 	if errors.Is(err, store.ErrConflict) {
 		fail(w, http.StatusConflict, "release_exists", "this version is already published; unpublish it before replacing it")
 		return
@@ -158,43 +160,6 @@ func updaterTarget(target string) (string, []string) {
 		return "linux", []string{".rpm"}
 	}
 	return "", nil
-}
-
-func (a *Server) packageReferenced(name string) (bool, error) {
-	usesFile := func(rawURL string) bool {
-		u, err := url.Parse(rawURL)
-		return err == nil && u.Path == "/files/"+name
-	}
-	usesManifest := func(raw string) bool {
-		var manifest updaterManifest
-		_ = json.Unmarshal([]byte(raw), &manifest)
-		for _, artifact := range manifest.Platforms {
-			if usesFile(artifact.URL) {
-				return true
-			}
-		}
-		return false
-	}
-	releases, err := a.store.ListReleases()
-	if err != nil {
-		return false, err
-	}
-	for _, release := range releases {
-		for _, rawURL := range []string{release.WinURL, release.MacURL, release.LinuxURL, release.AndroidURL} {
-			if usesFile(rawURL) {
-				return true, nil
-			}
-		}
-		raw, err := a.store.ReleaseUpdater(release.ID)
-		if err != nil {
-			return false, err
-		}
-		if usesManifest(raw) {
-			return true, nil
-		}
-	}
-	raw, err := a.store.UpdaterManifest()
-	return usesManifest(raw), err
 }
 
 func clientUpdaterTarget(r *http.Request) string {
