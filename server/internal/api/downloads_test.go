@@ -114,69 +114,56 @@ func TestDownloadDingtalkAccess(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("selected installer"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	anonymous := get(filePath)
-	start := anonymous.Header().Get("Location")
-	if anonymous.Code != http.StatusSeeOther || start != "/download/login?file="+url.QueryEscape(name) {
-		t.Fatalf("anonymous package response: %d %s", anonymous.Code, start)
-	}
-	firstPath, firstCookies := beginLogin(start)
-	otherPath, otherCookies := beginLogin(get("/files/app.apk").Header().Get("Location"))
-	browserCookies := append(firstCookies, otherCookies...)
-	if other := get(otherPath, browserCookies...); other.Header().Get("Location") != "/files/app.apk" {
-		t.Fatal("second file login changed its destination")
-	}
-	authorized := get(firstPath, browserCookies...)
-	if authorized.Code != http.StatusSeeOther || authorized.Header().Get("Location") != filePath {
-		t.Fatal("callback lost the original download")
-	}
-	var fileSession *http.Cookie
-	for _, c := range authorized.Result().Cookies() {
-		if c.Name == session.Name && c.MaxAge > 0 {
-			fileSession = c
-		}
-	}
-	if fileSession == nil {
-		t.Fatal("file login did not create an employee session")
-	}
-	attachment := get(authorized.Header().Get("Location"), fileSession)
+	attachment := get(filePath)
 	kind, params, err := mime.ParseMediaType(attachment.Header().Get("Content-Disposition"))
 	if err != nil || attachment.Code != http.StatusOK || attachment.Body.String() != "selected installer" || kind != "attachment" || params["filename"] != name {
-		t.Fatal("the browser did not receive the requested installer")
+		t.Fatal("the anonymous browser did not receive the requested installer")
 	}
-	firstPath, firstCookies = beginLogin(start)
-	canceled, err := url.Parse(get(firstPath+"&error=access_denied", firstCookies...).Header().Get("Location"))
-	if err != nil || canceled.Path != "/download" || canceled.Query().Get("login_error") != "canceled" || canceled.Query().Get("file") != name {
-		t.Fatal("canceling login lost the retry destination")
+	for _, method := range []string{http.MethodHead, http.MethodGet} {
+		req := httptest.NewRequest(method, filePath, nil)
+		if method == http.MethodGet {
+			req.Header.Set("Range", "bytes=1-3")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if method == http.MethodHead && (rec.Code != 200 || rec.Header().Get("Content-Length") != "18" || rec.Body.Len() != 0) ||
+			method == http.MethodGet && (rec.Code != 206 || rec.Body.String() != "ele") {
+			t.Fatalf("anonymous %s: %d %q", method, rec.Code, rec.Body.String())
+		}
 	}
-	badPath, badCookies := beginLogin("/download/login?file=" + url.QueryEscape("//example.invalid/test.apk"))
-	if got := get(badPath, badCookies...).Header().Get("Location"); got != "/download" {
-		t.Fatalf("accepted a nonlocal destination: %s", got)
+	for start, dest := range map[string]string{
+		"/download/login?file=" + url.QueryEscape(name):               filePath,
+		"/download/login?target=%2Fdownload%2Freleases%2F1%2Fwindows": "/download/releases/1/windows",
+	} {
+		if got := get(start); got.Code != http.StatusSeeOther || got.Header().Get("Location") != dest || len(got.Result().Cookies()) != 0 {
+			t.Fatalf("legacy installer entry %s prompted for authorization", start)
+		}
 	}
-	for _, target := range []string{iosDownloadPath, "/download/releases/1/windows"} {
-		start := get(target).Header().Get("Location")
-		if target == iosDownloadPath {
-			if start != "/download?login_required=ios" || get(start).Code != http.StatusOK {
-				t.Fatal("anonymous iOS entry did not return to catalog for login confirmation")
-			}
-			start = "/download/login?target=" + url.QueryEscape(iosDownloadPath)
-		}
-		if start != "/download/login?target="+url.QueryEscape(target) {
-			t.Fatalf("unprotected action %s: %s", target, start)
-		}
-		path, cookies := beginLogin(start)
-		retry, err := url.Parse(get(path+"&error=access_denied", cookies...).Header().Get("Location"))
-		if err != nil || retry.Path != "/download" || retry.Query().Get("target") != target || retry.Query().Get("login_error") != "canceled" {
-			t.Fatalf("lost action after cancellation: %v", retry)
-		}
-		retryQuery := retry.Query()
-		retryQuery.Del("login_error")
-		path, cookies = beginLogin("/download/login?" + retryQuery.Encode())
-		if got := get(path, cookies...).Header().Get("Location"); got != target {
-			t.Fatalf("login returned to %q instead of %q", got, target)
-		}
-		if got := get(start, session).Header().Get("Location"); got != target {
-			t.Fatalf("existing session triggered another login for %s", target)
-		}
+	// In-flight grants created before installers became public are still bound
+	// to the original, validated local action.
+	legacyState := downloadTargetStatePrefix + "inflight"
+	legacyCookie := a.downloadState(httptest.NewRequest("GET", "https://ops.example.com/download", nil), legacyState)
+	legacyCookie.Value = legacyState + "|" + url.QueryEscape(name)
+	if got := get(dingtalkCallbackPath+"?authCode=code&state="+legacyState, legacyCookie).Header().Get("Location"); got != filePath {
+		t.Fatalf("legacy callback returned to %q", got)
+	}
+	if get(iosDownloadPath).Code != http.StatusOK {
+		t.Fatal("iOS installation instructions must open without login")
+	}
+	start := "/download/login?target=" + url.QueryEscape(iosDownloadPath)
+	loginPath, cookies := beginLogin(start)
+	retry, err := url.Parse(get(loginPath+"&error=access_denied", cookies...).Header().Get("Location"))
+	if err != nil || retry.Path != "/download" || retry.Query().Get("target") != iosDownloadPath || retry.Query().Get("login_error") != "canceled" {
+		t.Fatalf("lost iOS action after cancellation: %v", retry)
+	}
+	retryQuery := retry.Query()
+	retryQuery.Del("login_error")
+	loginPath, cookies = beginLogin("/download/login?" + retryQuery.Encode())
+	if got := get(loginPath, cookies...).Header().Get("Location"); got != iosDownloadPath {
+		t.Fatalf("login returned to %q instead of iOS dialog", got)
+	}
+	if got := get(start, session).Header().Get("Location"); got != iosDownloadPath {
+		t.Fatal("existing employee session triggered another login")
 	}
 	for _, invalid := range []string{"//other.example/x", "/download/ios?next=//other", "/download/releases/1/other", "/admin"} {
 		if got := get("/download/login?target="+url.QueryEscape(invalid), session).Header().Get("Location"); got != "/download" {
@@ -190,8 +177,8 @@ func TestDownloadDingtalkAccess(t *testing.T) {
 	if _, err := s.SetUserStatus(u.ID, "disabled", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if get(listing, session).Code != http.StatusOK || get(iosDownloadPath, session).Code != http.StatusSeeOther || get("/files/app.apk", session).Header().Get("Location") != "/download/login?file=app.apk" || callback().Header().Get("Location") != "/download?login_error=disabled" {
-		t.Fatal("disabled user retained download access")
+	if get(listing, session).Code != http.StatusOK || get(iosDownloadPath, session).Code != http.StatusOK || get("/files/app.apk", session).Body.String() != "installer" || callback().Header().Get("Location") != "/download?login_error=disabled" {
+		t.Fatal("disabled session changed public access or authorized a new session")
 	}
 }
 
@@ -217,21 +204,24 @@ func TestPublicCatalogProtectsReleaseLinks(t *testing.T) {
 	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &catalog) != nil || len(catalog.Releases) != 2 || strings.Contains(rec.Body.String(), "cdn.example") || strings.Contains(rec.Body.String(), "updater_platforms") {
 		t.Fatal("anonymous catalog omitted versions or exposed private link information")
 	}
-	older := catalog.Releases[1]
+	newer, older := catalog.Releases[0], catalog.Releases[1]
 	want := fmt.Sprintf("/download/releases/%d/windows", history.ID)
-	if older.WinURL != want || older.MacURL != "/files/VergeN.dmg" || older.AndroidURL != "" {
+	if older.WinURL != "" || older.MacURL != "/files/VergeN.dmg" || older.AndroidURL != "" {
 		t.Fatalf("unexpected catalog links: %+v", older)
 	}
-	if res := serve(h, older.WinURL); res.Code != http.StatusSeeOther || !strings.HasPrefix(res.Header().Get("Location"), "/download/login?") {
+	if res := serve(h, want); res.Code != http.StatusNotFound || res.Header().Get("Location") != "" {
 		t.Fatal("anonymous visitor reached the external URL")
 	}
-	if got := serve(employee, older.WinURL).Header().Get("Location"); got != external {
+	if res := serve(h, newer.WinURL); res.Code != http.StatusSeeOther || res.Header().Get("Location") != "https://cdn.example.org/latest.exe" {
+		t.Fatal("public installer did not redirect directly to the published file")
+	}
+	if got := serve(employee, want).Header().Get("Location"); got != external {
 		t.Fatalf("expected original version-specific download, got %q", got)
 	}
 	if _, err := s.DeleteRelease(history.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := serve(employee, older.WinURL).Code; got != http.StatusNotFound {
+	if got := serve(employee, want).Code; got != http.StatusNotFound {
 		t.Fatalf("deleted external release: %d", got)
 	}
 }
@@ -260,6 +250,16 @@ func TestClientDownloadTicket(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
 		return rec
+	}
+	if err := os.WriteFile(filepath.Join(dir, "mac.app.tar.gz"), []byte("archive"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := serve("/files/mac.app.tar.gz"); got.Code == http.StatusOK || got.Header().Get("Location") != "" {
+		t.Fatal("updater-only archive was made public or redirected to login")
+	}
+	code, archive := doJSON(t, h, "GET", "https://ops.example.com/api/v1/admin/packages/mac.app.tar.gz/download", admin, nil)
+	if code != 200 || serve(archive["url"].(string)).Body.String() != "archive" {
+		t.Fatal("ticketed archive did not download")
 	}
 	ticket := link.Query().Get("ticket")
 	if serve(link.RequestURI()).Body.String() != "file" || serve("/files/other.deb?ticket="+ticket).Code != 401 {

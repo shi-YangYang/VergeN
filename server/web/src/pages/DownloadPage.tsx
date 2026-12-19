@@ -15,18 +15,24 @@ import { useCallback, useEffect, useState } from 'react'
 import mark from '../../../../src/assets/image/vergen-mark.svg'
 import { fetchDownloadReleases, type EmployeeDownloads } from '../api'
 import { PLATFORM_GLYPHS, type PlatformKey } from '../assets/platform-glyphs'
-import { needsDownloadHandoff } from '../components/download-handoff-env'
+import {
+  installerLink,
+  needsDownloadHandoff,
+} from '../components/download-handoff-env'
 import { DownloadHandoff } from '../components/DownloadHandoff'
 import { alertContext } from '../components/message-context'
 import { LoadError } from '../components/Messages'
 import { PHONE_LAYOUT_QUERY } from '../components/PhoneLayout'
-import { IOSDownloadCard, IOSLoginPrompt } from '../features/ios/IOSAccess'
+import { IOSDownloadCard } from '../features/ios/IOSAccess'
 import { PLATFORM_LABELS } from '../features/releases/platforms'
+
+type Handoff = { url: string; label: string; waiting: boolean }
 
 export function DownloadPage({ onBack }: { onBack: () => void }) {
   const phone = useMediaQuery(PHONE_LAYOUT_QUERY)
   const [downloads, setDownloads] = useState<EmployeeDownloads | null>(null)
   const [error, setError] = useState('')
+  const [handoff, setHandoff] = useState<Handoff | null>(null)
   const [selectedReleaseId, setSelectedReleaseId] = useState<number | null>(
     null,
   )
@@ -35,24 +41,18 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
   const release =
     releases?.find((item) => item.id === selectedReleaseId) ?? latest
   const isLatest = release === latest
-  const publishedPaths = new Set(
+  const publishedNames = new Set(
     (releases ?? []).flatMap((release) =>
       [
         release.win_url,
         release.mac_url,
         release.linux_url,
         release.android_url,
-      ].map((url) => {
-        try {
-          return new URL(url, window.location.origin).pathname
-        } catch {
-          return ''
-        }
-      }),
+      ].map((url) => installerLink(url)?.fileName),
     ),
   )
   const packages = (downloads?.packages ?? []).filter(
-    (file) => !publishedPaths.has(`/files/${encodeURIComponent(file.name)}`),
+    (file) => !publishedNames.has(file.name),
   )
 
   const load = useCallback(async () => {
@@ -68,17 +68,61 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
     void load()
   }, [load])
 
+  // Some webviews silently ignore external navigation. Offer a manual fallback
+  // only if this page stayed visible; never start a second automatic download.
+  useEffect(() => {
+    if (!handoff?.waiting || document.hidden) return
+    const clear = () => setHandoff(null)
+    const timer = window.setTimeout(() => {
+      setHandoff((active) =>
+        active === handoff ? { ...handoff, waiting: false } : active,
+      )
+    }, 1800)
+    document.addEventListener('visibilitychange', clear)
+    window.addEventListener('pagehide', clear)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', clear)
+      window.removeEventListener('pagehide', clear)
+    }
+  }, [handoff])
+
   const desktopInstallers = release && (
     <>
-      <PlatformCard kind="windows" label="Windows" url={release.win_url} />
-      <PlatformCard kind="macos" label="macOS" url={release.mac_url} />
-      <PlatformCard kind="linux" label="Linux" url={release.linux_url} />
+      <PlatformCard
+        onHandoff={setHandoff}
+        kind="windows"
+        label="Windows"
+        url={release.win_url}
+      />
+      <PlatformCard
+        onHandoff={setHandoff}
+        kind="macos"
+        label="macOS"
+        url={release.mac_url}
+      />
+      <PlatformCard
+        onHandoff={setHandoff}
+        kind="linux"
+        label="Linux"
+        url={release.linux_url}
+      />
     </>
   )
 
   return (
     <main className="download-wrap">
-      <IOSLoginPrompt />
+      {handoff && !handoff.waiting && (
+        <DownloadHandoff
+          title={`下载 ${handoff.label} 安装包`}
+          url={handoff.url}
+          onContinue={() => {
+            setHandoff(null)
+            window.location.assign(handoff.url)
+          }}
+          onClose={() => setHandoff(null)}
+        />
+      )}
       <div className="download-hero">
         <div className="entry-brand">
           <img src={mark} alt="" /> VergeN
@@ -115,7 +159,10 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
                 value={release}
                 getOptionKey={(item) => item.id}
                 getOptionLabel={(item) => `v${item.version}`}
-                onChange={(_, item) => setSelectedReleaseId(item.id)}
+                onChange={(_, item) => {
+                  setHandoff(null)
+                  setSelectedReleaseId(item.id)
+                }}
                 noOptionsText="没有匹配的版本"
                 openText="展开版本列表"
                 closeText="收起版本列表"
@@ -145,6 +192,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
             <>
               <div className="download-phone-apps">
                 <PlatformCard
+                  onHandoff={setHandoff}
                   kind="android"
                   label="Android"
                   url={release.android_url}
@@ -184,6 +232,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
               >
                 {desktopInstallers}
                 <PlatformCard
+                  onHandoff={setHandoff}
                   kind="android"
                   label="Android"
                   url={release.android_url}
@@ -203,6 +252,7 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
             <div className="download-grid download-legacy-grid">
               {packages.map((file) => (
                 <PlatformCard
+                  onHandoff={setHandoff}
                   key={file.name}
                   kind={file.platform}
                   label={PLATFORM_LABELS[file.platform]}
@@ -223,12 +273,14 @@ export function DownloadPage({ onBack }: { onBack: () => void }) {
 }
 
 function PlatformCard({
+  onHandoff,
   kind,
   label,
   url,
   fileName,
   size,
 }: {
+  onHandoff: (entry: Handoff) => void
   kind: PlatformKey
   label: string
   url: string
@@ -236,47 +288,45 @@ function PlatformCard({
   size?: string
 }) {
   const glyph = PLATFORM_GLYPHS[kind]
-  const disabled = !url
-  const [handoff, setHandoff] = useState(false)
+  const link = installerLink(url)
+  const disabled = !link
   return (
-    <>
-      <CardActionArea
-        component="a"
-        disabled={disabled}
-        className={`platform-card${disabled ? ' platform-card-disabled' : ''}`}
-        href={disabled ? undefined : url}
-        rel="noreferrer"
-        onClick={(event) => {
-          if (!disabled && needsDownloadHandoff()) {
-            event.preventDefault()
-            setHandoff(true)
+    <CardActionArea
+      component="a"
+      disabled={disabled}
+      className={`platform-card${disabled ? ' platform-card-disabled' : ''}`}
+      href={link?.href}
+      target={link?.dingTalk && !link.intent ? '_blank' : undefined}
+      rel="noopener noreferrer"
+      onClick={(event) => {
+        if (!link || !needsDownloadHandoff()) return
+        if (!link.dingTalk || link.intent) event.preventDefault()
+        onHandoff({ url: link.href, label, waiting: link.dingTalk })
+        if (link.intent) {
+          try {
+            // Android requires a direct user gesture, not a timer or AJAX callback.
+            window.location.assign(link.intent)
+          } catch {
+            onHandoff({ url: link.href, label, waiting: false })
           }
-        }}
-        aria-disabled={disabled}
-      >
-        <svg viewBox={glyph.viewbox} width="34" height="34" aria-hidden>
-          {glyph.paths.map((path) => (
-            <path
-              key={path.slice(0, 14)}
-              d={path}
-              fill={kind === 'macos' ? 'currentColor' : glyph.color}
-            />
-          ))}
-        </svg>
-        <span>{label}</span>
-        {fileName && <span className="download-file-name">{fileName}</span>}
-        <span className="muted" style={{ fontSize: 12 }}>
-          {disabled ? '暂无安装包' : size ? `下载 · ${size}` : '下载'}
-        </span>
-      </CardActionArea>
-      {handoff && (
-        <DownloadHandoff
-          title={`下载 ${label} 安装包`}
-          url={url}
-          onContinue={() => window.location.assign(url)}
-          onClose={() => setHandoff(false)}
-        />
-      )}
-    </>
+        }
+      }}
+      aria-disabled={disabled}
+    >
+      <svg viewBox={glyph.viewbox} width="34" height="34" aria-hidden>
+        {glyph.paths.map((path) => (
+          <path
+            key={path.slice(0, 14)}
+            d={path}
+            fill={kind === 'macos' ? 'currentColor' : glyph.color}
+          />
+        ))}
+      </svg>
+      <span>{label}</span>
+      {fileName && <span className="download-file-name">{fileName}</span>}
+      <span className="muted" style={{ fontSize: 12 }}>
+        {disabled ? '暂无安装包' : size ? `下载 · ${size}` : '下载'}
+      </span>
+    </CardActionArea>
   )
 }

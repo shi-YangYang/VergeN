@@ -28,10 +28,11 @@ import {
   useRef,
   useState,
 } from 'react'
-import { useMatch, useNavigate, useSearchParams } from 'react-router-dom'
+import { useMatch, useNavigate } from 'react-router-dom'
 
 import {
   claimIOSSubscription,
+  IOSLoginRequired,
   listIOSSubscriptions,
   getIOSSubscriptionAddress,
   importIOSSubscriptions,
@@ -40,8 +41,6 @@ import {
 } from '../../api'
 import { PLATFORM_GLYPHS } from '../../assets/platform-glyphs'
 import { ConfirmActionDialog } from '../../components/ConfirmActionDialog'
-import { needsDownloadHandoff } from '../../components/download-handoff-env'
-import { DownloadHandoff } from '../../components/DownloadHandoff'
 import { useMessage } from '../../components/message-context'
 import { MessageHelp, MessageNotice } from '../../components/Messages'
 import { PHONE_LAYOUT_QUERY } from '../../components/PhoneLayout'
@@ -604,36 +603,6 @@ export function IOSSettingsPage() {
   )
 }
 
-export function IOSLoginPrompt() {
-  const [query] = useSearchParams()
-  const navigate = useNavigate()
-  const close = () => navigate('/download', { replace: true })
-
-  return (
-    <Dialog
-      open={query.get('login_required') === 'ios'}
-      onClose={close}
-      maxWidth="xs"
-      fullWidth
-      aria-labelledby="ios-login-title"
-      aria-describedby="ios-login-description"
-    >
-      <DialogTitle id="ios-login-title">需要使用公司钉钉登录</DialogTitle>
-      <DialogContent id="ios-login-description">
-        登录后即可打开 Clash Mi 的个人订阅。
-      </DialogContent>
-      <DialogActions>
-        <Button variant="outlined" onClick={close}>
-          取消
-        </Button>
-        <Button href="/download/login?target=%2Fdownload%2Fios">
-          使用钉钉登录
-        </Button>
-      </DialogActions>
-    </Dialog>
-  )
-}
-
 export function IOSDownloadCard() {
   const open = useMatch('/download/ios') !== null
   const navigate = useNavigate()
@@ -701,7 +670,6 @@ function IOSClaimDialog({ onClose }: { onClose: () => void }) {
     text: string
   } | null>(null)
   const [busy, setBusy] = useState(false)
-  const [storeHandoff, setStoreHandoff] = useState(false)
 
   useLayoutEffect(() => () => pendingRef.current?.abort(), [])
   useLayoutEffect(() => {
@@ -738,28 +706,21 @@ function IOSClaimDialog({ onClose }: { onClose: () => void }) {
         })
       }
     } catch (err) {
-      if (!request.signal.aborted) {
-        setFeedback({
-          kind: 'error',
-          text: err instanceof Error ? err.message : '领取失败，请重试',
-        })
+      if (request.signal.aborted) return
+      if (err instanceof IOSLoginRequired) {
+        window.location.assign('/download/login?target=%2Fdownload%2Fios')
+        return
       }
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : '领取失败，请重试',
+      })
     } finally {
       if (!request.signal.aborted) {
         pendingRef.current = null
         setBusy(false)
       }
     }
-  }
-  if (storeHandoff) {
-    return (
-      <DownloadHandoff
-        title="下载 Clash Mi"
-        url={clashMiStoreURL}
-        onContinue={() => window.location.assign(clashMiStoreURL)}
-        onClose={() => setStoreHandoff(false)}
-      />
-    )
   }
   return (
     <Dialog
@@ -800,14 +761,6 @@ function IOSClaimDialog({ onClose }: { onClose: () => void }) {
           href={clashMiStoreURL}
           rel="noreferrer"
           disabled={busy}
-          onClick={(event) => {
-            if (needsDownloadHandoff()) {
-              event.preventDefault()
-              setManualUrl('')
-              setFeedback(null)
-              setStoreHandoff(true)
-            }
-          }}
         >
           下载 Clash Mi
         </Button>
