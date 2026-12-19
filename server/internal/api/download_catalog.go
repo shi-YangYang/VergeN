@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 
@@ -42,6 +43,25 @@ type catalogRelease struct {
 	AndroidURL string `json:"android_url"`
 }
 
+// An external redirect reveals its complete Location to the browser. Older
+// releases could store signed URLs, so only publish plain installer links.
+func (a *Server) publicInstaller(r *http.Request, raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	if row, ok := web.PackageFile(path.Base(u.Path), 0); !ok || row.Kind != "installer" {
+		return ""
+	}
+	if name := a.localPackageName(r, raw); name != "" {
+		return "/files/" + url.PathEscape(name)
+	}
+	if (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+		return raw
+	}
+	return ""
+}
+
 // The public catalog contains only local entry points, not external download
 // credentials, updater data or employee-specific subscription addresses.
 func (a *Server) handleDownloadReleases(w http.ResponseWriter, r *http.Request) {
@@ -54,11 +74,9 @@ func (a *Server) handleDownloadReleases(w http.ResponseWriter, r *http.Request) 
 	out := make([]catalogRelease, 0, len(list))
 	for _, release := range list {
 		link := func(platform, raw string) string {
-			if name := a.localPackageName(r, raw); name != "" {
-				return "/files/" + url.PathEscape(name)
-			}
-			if !validateSubscriptionURL(raw) {
-				return ""
+			target := a.publicInstaller(r, raw)
+			if target == "" || strings.HasPrefix(target, "/files/") {
+				return target
 			}
 			return releaseDownloadPrefix + strconv.FormatInt(release.ID, 10) + "/" + platform
 		}
@@ -80,10 +98,6 @@ func (a *Server) serveReleaseDownload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if a.downloadUser(r) == nil {
-		http.Redirect(w, r, "/download/login?"+downloadTarget(r.URL.Path).query().Encode(), http.StatusSeeOther)
-		return
-	}
 	release, err := a.store.GetReleaseByID(id)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
@@ -97,11 +111,14 @@ func (a *Server) serveReleaseDownload(w http.ResponseWriter, r *http.Request) {
 		"windows": release.WinURL, "macos": release.MacURL,
 		"linux": release.LinuxURL, "android": release.AndroidURL,
 	}[platform]
-	if name := a.localPackageName(r, raw); name != "" {
-		raw = "/files/" + url.PathEscape(name)
-	} else if !validateSubscriptionURL(raw) {
+	target := a.publicInstaller(r, raw)
+	if target == "" && a.downloadUser(r) != nil && validateSubscriptionURL(raw) {
+		// Preserve existing authorized links that were never public.
+		target = raw
+	}
+	if target == "" {
 		http.NotFound(w, r)
 		return
 	}
-	http.Redirect(w, r, raw, http.StatusSeeOther)
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }

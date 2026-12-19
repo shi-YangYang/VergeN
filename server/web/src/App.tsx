@@ -739,7 +739,7 @@ function GatewayPage() {
           <h1 id="gateway-title">
             企业 <span>VPN</span>
           </h1>
-          <p>先选择客户端，下载安装包或领取 iOS 订阅时再用公司钉钉登录。</p>
+          <p>直接下载安装包。仅复制 iOS 订阅地址时需要公司钉钉登录。</p>
           <Button href="/download" endIcon={<ArrowForwardRounded />}>
             下载客户端
           </Button>
@@ -1329,6 +1329,9 @@ function RouterShell() {
                 text={messages[error] ?? '钉钉登录失败，请重试。'}
               />
               <Button href={retry}>重新使用钉钉登录</Button>
+              <Button variant="text" href="/download">
+                返回下载页
+              </Button>
             </Paper>
           </main>
         </MessageProvider>

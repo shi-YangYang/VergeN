@@ -396,6 +396,8 @@ export const importIOSSubscriptions = (text: string) =>
 export const revokeIOSSubscription = (id: number) =>
   request('/admin/ios/subscriptions/' + id, { method: 'DELETE' })
 
+export class IOSLoginRequired extends Error {}
+
 export async function claimIOSSubscription(
   signal?: AbortSignal,
 ): Promise<string> {
@@ -405,10 +407,7 @@ export async function claimIOSSubscription(
     headers: { 'Content-Type': 'application/json' },
     cache: 'no-store',
   })
-  if (response.status === 401) {
-    window.location.replace('/download/ios')
-    throw new Error('正在跳转到钉钉登录…')
-  }
+  if (response.status === 401) throw new IOSLoginRequired()
   const result = await response.json()
   if (!response.ok) throw new Error(result.error?.message || '领取失败，请重试')
   return result.url

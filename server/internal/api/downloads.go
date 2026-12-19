@@ -91,7 +91,9 @@ func (a *Server) startDownloadLogin(w http.ResponseWriter, r *http.Request) {
 	if target == "" {
 		target = actionTarget(r.URL.Query().Get("target"))
 	}
-	if a.downloadUser(r) != nil {
+	// Old installer links can skip authorization; in-flight OAuth callbacks
+	// still validate their original state and destination below.
+	if (target != "" && target != iosDownloadPath) || a.downloadUser(r) != nil {
 		http.Redirect(w, r, target.destination(), http.StatusSeeOther)
 		return
 	}
@@ -210,33 +212,26 @@ func (a *Server) downloadUser(r *http.Request) *store.User {
 	return nil
 }
 
-func (a *Server) serveDownloadPage(panel http.Handler) http.HandlerFunc {
+func serveDownloadPage(panel http.Handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
-		if r.URL.Path == iosDownloadPath && a.downloadUser(r) == nil {
-			http.Redirect(w, r, "/download?login_required=ios", http.StatusSeeOther)
-			return
-		}
 		panel.ServeHTTP(w, r)
 	}
 }
 
 func (a *Server) servePackage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, no-store")
-	if ticket := r.URL.Query().Get("ticket"); ticket != "" {
-		if u, scope := a.downloadIdentity(ticket); u != nil && scope == "file:"+r.PathValue("name") {
-			web.Files(a.downloads)(w, r)
+	name := r.PathValue("name")
+	if tickets, supplied := r.URL.Query()["ticket"]; supplied {
+		// Never silently downgrade invalid client or administrator tickets to
+		// an anonymous download, even for a publicly available installer.
+		u, scope := a.downloadIdentity(tickets[0])
+		if len(tickets) != 1 || u == nil || scope != "file:"+name {
+			fail(w, http.StatusUnauthorized, "invalid_download_ticket", "下载凭证无效或已过期")
 			return
 		}
-	}
-	if a.downloadUser(r) == nil {
-		if r.Method == http.MethodGet && !r.URL.Query().Has("ticket") {
-			if name := downloadFileName(r.PathValue("name")); name != "" {
-				http.Redirect(w, r, "/download/login?file="+url.QueryEscape(name), http.StatusSeeOther)
-				return
-			}
-		}
-		fail(w, http.StatusUnauthorized, "download_login_required", "请用公司钉钉登录下载页")
+	} else if row, ok := web.PackageFile(name, 0); !ok || (row.Kind != "installer" && a.downloadUser(r) == nil) {
+		http.NotFound(w, r)
 		return
 	}
 	web.Files(a.downloads)(w, r)

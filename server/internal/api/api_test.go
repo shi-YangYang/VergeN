@@ -476,7 +476,6 @@ func TestEmployeeDownloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h = withEmployeeDownloadSession(t, h, s)
 	packages := map[string]string{
 		"VergeN 1.0.2_x64-setup.exe":         "windows",
 		"VergeN_1.0.2_aarch64.dmg":           "macos",
